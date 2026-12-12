@@ -45,6 +45,10 @@ pub trait Controller: Send + Sync {
     ) {
     }
 
+    /// Oldest send time still tracked by loss recovery across all packet number spaces.
+    /// Controllers retaining per-send delivery samples can discard older history.
+    fn on_oldest_outstanding(&mut self, _sent: Option<Instant>) {}
+
     /// Packets were deemed lost or marked congested
     ///
     /// `in_persistent_congestion` indicates whether all packets sent within the persistent
@@ -64,6 +68,12 @@ pub trait Controller: Send + Sync {
 
     /// Number of ack-eliciting bytes that may be in flight
     fn window(&self) -> u64;
+
+    /// Bytes per second to pace transmissions at, for a controller that models the path's
+    /// delivery rate. `None` paces at 1.25 × [`window`](Self::window) per smoothed RTT.
+    fn pacing_rate(&self) -> Option<u64> {
+        None
+    }
 
     /// Retrieve implementation-specific metrics used to populate `qlog` traces when they are enabled
     fn metrics(&self) -> ControllerMetrics {

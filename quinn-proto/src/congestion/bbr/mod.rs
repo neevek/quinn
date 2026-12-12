@@ -5,15 +5,19 @@ use std::sync::Arc;
 use rand::{Rng, SeedableRng};
 
 use crate::congestion::ControllerMetrics;
+use crate::congestion::bbr::baseline_loss::BaselineLoss;
 use crate::congestion::bbr::bw_estimation::BandwidthEstimation;
 use crate::congestion::bbr::min_max::MinMax;
+use crate::congestion::bbr::policer::{AckSummary, Policer, PolicerEvent};
 use crate::connection::RttEstimator;
 use crate::{Duration, Instant};
 
 use super::{BASE_DATAGRAM_SIZE, Controller, ControllerFactory};
 
+mod baseline_loss;
 mod bw_estimation;
 mod min_max;
+mod policer;
 
 /// Experimental! Use at your own risk.
 ///
@@ -57,6 +61,12 @@ pub struct Bbr {
     round_wo_bw_gain: u64,
     ack_aggregation: AckAggregationState,
     random_number_generator: rand::rngs::StdRng,
+    baseline_loss: BaselineLoss,
+    policer: Policer,
+    total_lost: u64,
+    round_started_at: Option<Instant>,
+    round_acked: u64,
+    round_lost: u64,
 }
 
 impl Bbr {
@@ -98,6 +108,12 @@ impl Bbr {
             round_wo_bw_gain: 0,
             ack_aggregation: AckAggregationState::default(),
             random_number_generator: rand::rngs::StdRng::from_os_rng(),
+            baseline_loss: BaselineLoss::new(),
+            policer: Policer::default(),
+            total_lost: 0,
+            round_started_at: None,
+            round_acked: 0,
+            round_lost: 0,
         }
     }
 
@@ -185,15 +201,11 @@ impl Bbr {
         if should_advance_gain_cycling {
             self.current_cycle_offset = (self.current_cycle_offset + 1) % K_PACING_GAIN.len() as u8;
             self.last_cycle_start = Some(now);
-            // Stay in low gain mode until the target BDP is hit.  Low gain mode
-            // will be exited immediately when the target BDP is achieved.
-            if DRAIN_TO_TARGET
-                && self.pacing_gain < 1.0
-                && (K_PACING_GAIN[self.current_cycle_offset as usize] - 1.0).abs() < f32::EPSILON
-                && in_flight > self.get_target_cwnd(1.0)
-            {
-                return;
-            }
+            // The drain phase lasts one min RTT, as in Linux BBR, even while in flight stays
+            // above the BDP. Holding it until in flight reached bw × min_rtt never ended on a
+            // path whose RTT under load sits well above its minimum (Wi-Fi aggregation, ack
+            // delay: 13 ms against 5 ms measured); with the pacer at the pacing rate, 65-81%
+            // of ProbeBW ran at 0.75 and the estimate decayed. Stock pacing ignored the gain.
             self.pacing_gain = K_PACING_GAIN[self.current_cycle_offset as usize];
         }
     }
@@ -256,11 +268,21 @@ impl Bbr {
         self.exiting_quiescence = false;
     }
 
+    /// The bandwidth model: a detected policer's rate, else the max-filtered estimate.
+    fn bw(&self) -> u64 {
+        if self.policer.in_use() {
+            self.policer.bw()
+        } else {
+            self.max_bandwidth.get_estimate()
+        }
+    }
+
     fn get_target_cwnd(&self, gain: f32) -> u64 {
-        let bw = self.max_bandwidth.get_estimate();
+        let bw = self.bw();
         let bdp = self.min_rtt.as_micros() as u64 * bw;
         let bdpf = bdp as f64;
-        let cwnd = ((gain as f64 * bdpf) / 1_000_000f64) as u64;
+        // Bytes in flight include those that persistent loss will drop.
+        let cwnd = ((gain as f64 * bdpf * self.baseline_loss.compensation()) / 1_000_000f64) as u64;
         // BDP estimate will be zero if no bandwidth samples are available yet.
         if cwnd == 0 {
             return self.init_cwnd;
@@ -277,11 +299,21 @@ impl Bbr {
     }
 
     fn calculate_pacing_rate(&mut self) {
-        let bw = self.max_bandwidth.get_estimate();
-        if bw == 0 {
+        let bw = self.bw();
+        // The first ACK is processed before recovery publishes its RTT. Keep
+        // window-based pacing until the initial-window / RTT rate can be seeded.
+        if bw == 0 || self.min_rtt.is_zero() {
             return;
         }
-        let target_rate = (bw as f64 * self.pacing_gain as f64) as u64;
+        // Probing above a policer's rate only feeds its drops.
+        let pacing_gain = if self.policer.in_use() && self.mode == Mode::ProbeBw {
+            1.0
+        } else {
+            self.pacing_gain
+        };
+        // Send enough that, after persistent loss, delivery matches the model.
+        let target_rate =
+            (bw as f64 * pacing_gain as f64 * self.baseline_loss.compensation()) as u64;
         if self.is_at_full_bandwidth {
             self.pacing_rate = target_rate;
             return;
@@ -363,6 +395,37 @@ impl Bbr {
             .max(self.min_cwnd);
     }
 
+    /// Ends STARTUP when the round just finished lost [`STARTUP_EXCESS_LOSS_PPM`] or more
+    /// beyond the persistent baseline, and resets the estimate to what that round
+    /// delivered. A token-bucket policer passes a line-rate burst that STARTUP takes for
+    /// the path's rate; one measured uplink then lost 59-79% of a 2.9x pace for two
+    /// seconds, and the long drain that followed aged the real rate out of the max filter.
+    fn maybe_exit_startup_on_loss(&mut self, now: Instant) {
+        if self.is_at_full_bandwidth || self.mode != Mode::Startup {
+            return;
+        }
+        let total = self.round_acked + self.round_lost;
+        if total < STARTUP_LOSS_MIN_PACKETS * self.current_mtu {
+            return;
+        }
+        let loss_ppm = (u128::from(self.round_lost) * 1_000_000 / u128::from(total)) as u32;
+        if loss_ppm < self.baseline_loss.ppm() + STARTUP_EXCESS_LOSS_PPM {
+            return;
+        }
+        let Some(started) = self.round_started_at else {
+            return;
+        };
+        let Some(delivered_rate) = BandwidthEstimation::bw_from_delta(
+            self.round_acked,
+            now.saturating_duration_since(started),
+        ) else {
+            return;
+        };
+        self.is_at_full_bandwidth = true;
+        self.max_bandwidth
+            .reset_estimate(self.round_count, delivered_rate);
+    }
+
     /// <https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control#section-4.3.2.2>
     fn check_if_full_bw_reached(&mut self, app_limited: bool) {
         if app_limited {
@@ -378,9 +441,10 @@ impl Bbr {
         }
 
         self.round_wo_bw_gain += 1;
-        if self.round_wo_bw_gain >= K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP as u64
-            || (self.recovery_state.in_recovery())
-        {
+        // Only a bandwidth plateau ends STARTUP, as in Linux BBR. Leaving on the first
+        // loss recovery ended it within a round or two on a path with persistent random
+        // loss, at a small fraction of the path's rate.
+        if self.round_wo_bw_gain >= K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP as u64 {
             self.is_at_full_bandwidth = true;
         }
     }
@@ -403,9 +467,21 @@ impl Controller for Bbr {
         self.max_bandwidth
             .on_ack(now, sent, bytes, self.round_count, app_limited);
         self.acked_bytes += bytes;
-        if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
+        if self.min_rtt.is_zero() {
+            // The first sample starts the ProbeRTT clock: with no sample yet the filter
+            // counts as expired, and ProbeRTT would otherwise fire on the first
+            // non-app-limited ack and hold min_rtt at zero for a full interval.
+            self.probe_rtt_last_started_at.get_or_insert(now);
+            if rtt.has_sample() {
+                self.min_rtt = rtt.min();
+            }
+        } else if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
             self.min_rtt = rtt.min();
         }
+    }
+
+    fn on_oldest_outstanding(&mut self, sent: Option<Instant>) {
+        self.max_bandwidth.retire_sends(sent);
     }
 
     fn on_end_acks(
@@ -422,7 +498,8 @@ impl Controller for Bbr {
             self.round_count,
             self.max_bandwidth.get_estimate(),
         );
-        self.max_bandwidth.end_acks(self.round_count, app_limited);
+        self.max_bandwidth
+            .end_acks(self.round_count, app_limited, in_flight, self.min_rtt);
         if let Some(largest_acked_packet) = largest_packet_num_acked {
             self.max_acked_packet_number = largest_acked_packet;
         }
@@ -434,17 +511,48 @@ impl Controller for Bbr {
             if is_round_start {
                 self.current_round_trip_end_packet_number = self.max_sent_packet_number;
                 self.round_count += 1;
+                self.maybe_exit_startup_on_loss(now);
+                self.baseline_loss.on_round_start(self.current_mtu);
+                self.round_started_at = Some(now);
+                self.round_acked = 0;
+                self.round_lost = 0;
             }
         }
 
         self.update_recovery_state(is_round_start);
+
+        self.total_lost += self.loss_state.lost_bytes;
+        self.round_acked += bytes_acked;
+        self.round_lost += self.loss_state.lost_bytes;
+        let policer_event = self.policer.on_acks(&AckSummary {
+            now,
+            round_start: is_round_start,
+            losses: self.loss_state.has_losses(),
+            app_limited: app_limited || self.max_bandwidth.last_sample_app_limited(),
+            probe_bw: self.mode == Mode::ProbeBw,
+            delivered: self.max_bandwidth.delivered(),
+            lost: self.total_lost,
+            baseline_ppm: self.baseline_loss.ppm(),
+        });
+        match policer_event {
+            PolicerEvent::Detected => self.is_at_full_bandwidth = true,
+            PolicerEvent::Expired if self.mode == Mode::ProbeBw => {
+                self.enter_probe_bandwidth_mode(now)
+            }
+            PolicerEvent::Expired | PolicerEvent::None => {}
+        }
 
         if self.mode == Mode::ProbeBw {
             self.update_gain_cycle_phase(now, in_flight);
         }
 
         if is_round_start && !self.is_at_full_bandwidth {
-            self.check_if_full_bw_reached(app_limited);
+            // As in Linux BBR, an app-limited sample cannot show a plateau: STARTUP could
+            // otherwise end in the first rounds after the handshake, whose samples are
+            // app-limited and cannot raise the estimate.
+            self.check_if_full_bw_reached(
+                app_limited || self.max_bandwidth.last_sample_app_limited(),
+            );
         }
 
         self.maybe_exit_startup_or_drain(now, in_flight);
@@ -457,6 +565,8 @@ impl Controller for Bbr {
         self.calculate_recovery_window(bytes_acked, self.loss_state.lost_bytes, in_flight);
 
         self.prev_in_flight_count = in_flight;
+        self.baseline_loss
+            .on_acks(bytes_acked, self.loss_state.lost_bytes);
         self.loss_state.reset();
     }
 
@@ -484,6 +594,10 @@ impl Controller for Bbr {
             return self.cwnd.min(self.recovery_window);
         }
         self.cwnd
+    }
+
+    fn pacing_rate(&self) -> Option<u64> {
+        (self.pacing_rate > 0).then_some(self.pacing_rate)
     }
 
     fn metrics(&self) -> ControllerMetrics {
@@ -643,4 +757,140 @@ const K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP: u8 = 3;
 const K_MAX_INITIAL_CONGESTION_WINDOW: u64 = 200;
 
 const PROBE_RTT_BASED_ON_BDP: bool = true;
-const DRAIN_TO_TARGET: bool = true;
+
+/// Loss in one STARTUP round, beyond the persistent baseline, that ends STARTUP. Far above
+/// random loss (a measured lossy downlink stayed under 20% even at 2.9x its rate) and far
+/// below a policer's drops once its bucket is spent (59-79%).
+const STARTUP_EXCESS_LOSS_PPM: u32 = 300_000;
+/// Packets a round must carry for its loss to end STARTUP.
+const STARTUP_LOSS_MIN_PACKETS: u64 = 64;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_rtt_above_initial_guess_sets_bdp_without_waiting_for_probe_rtt() {
+        let start = Instant::now();
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let mut rtt = RttEstimator::new(Duration::from_millis(250));
+        let sample = Duration::from_millis(450);
+        for i in 0..2 {
+            let sent = start + sample * i;
+            bbr.on_sent(sent, 1200, i.into());
+            bbr.on_ack(sent + sample, sent, 1200, true, &rtt);
+            bbr.on_end_acks(sent + sample, 0, true, Some(i.into()));
+            rtt.update(Duration::ZERO, sample);
+        }
+        assert_eq!(bbr.min_rtt, sample);
+        assert_ne!(bbr.mode, Mode::ProbeRtt);
+    }
+
+    #[test]
+    fn first_rtt_sample_sets_min_rtt_even_when_app_limited() {
+        // The connection calls on_ack and on_end_acks before it updates the RTT
+        // estimator, so the first batch sees only the initial RTT.
+        let start = Instant::now();
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let mut rtt = RttEstimator::new(Duration::from_millis(250));
+        bbr.on_sent(start, 1200, 0);
+        let acked_at = start + Duration::from_millis(160);
+        bbr.on_ack(acked_at, start, 1200, true, &rtt);
+        bbr.on_end_acks(acked_at, 0, true, Some(0));
+        rtt.update(Duration::ZERO, Duration::from_millis(160));
+        assert_eq!(bbr.min_rtt, Duration::ZERO);
+        assert_eq!(
+            bbr.pacing_rate(),
+            None,
+            "wait for a measured RTT before pacing"
+        );
+
+        bbr.on_sent(acked_at, 1200, 1);
+        let next = acked_at + Duration::from_millis(160);
+        bbr.on_ack(next, acked_at, 1200, false, &rtt);
+        bbr.on_end_acks(next, 0, false, Some(1));
+        assert_ne!(
+            bbr.mode,
+            Mode::ProbeRtt,
+            "ProbeRTT must wait a full interval"
+        );
+        assert_eq!(bbr.min_rtt, Duration::from_millis(160));
+        assert_eq!(
+            bbr.pacing_rate(),
+            BandwidthEstimation::bw_from_delta(bbr.init_cwnd, bbr.min_rtt),
+            "the first measured pacing rate uses the initial congestion window"
+        );
+    }
+
+    const MBIT: u64 = 125_000;
+
+    fn in_startup(estimate: u64) -> Bbr {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        bbr.min_rtt = Duration::from_millis(160);
+        bbr.max_bandwidth.reset_estimate(0, estimate);
+        bbr
+    }
+
+    /// Closes a 160 ms STARTUP round of `packets` 1200-byte packets, `lost` of them lost.
+    fn startup_round(bbr: &mut Bbr, packets: u64, lost: u64) {
+        let start = Instant::now();
+        bbr.round_started_at = Some(start);
+        bbr.round_acked = (packets - lost) * 1200;
+        bbr.round_lost = lost * 1200;
+        bbr.maybe_exit_startup_on_loss(start + Duration::from_millis(160));
+    }
+
+    #[test]
+    fn startup_ends_on_heavy_loss_at_the_rate_the_round_delivered() {
+        let mut bbr = in_startup(230 * MBIT);
+        // 1000 packets, 70% lost: 300 delivered in 160 ms is 18 Mbit/s.
+        startup_round(&mut bbr, 1000, 700);
+        assert!(bbr.is_at_full_bandwidth);
+        assert_eq!(bbr.max_bandwidth.get_estimate(), 300 * 1200 * 1000 / 160);
+    }
+
+    #[test]
+    fn startup_continues_through_moderate_or_sparse_loss() {
+        let mut bbr = in_startup(100 * MBIT);
+        // 25% loss is under the 30-point excess.
+        startup_round(&mut bbr, 1000, 250);
+        assert!(!bbr.is_at_full_bandwidth);
+        // A round under 64 packets does not count, however lossy.
+        startup_round(&mut bbr, 40, 35);
+        assert!(!bbr.is_at_full_bandwidth);
+        assert_eq!(bbr.max_bandwidth.get_estimate(), 100 * MBIT);
+    }
+
+    #[test]
+    fn a_detected_policer_sets_the_model_and_cruises_at_gain_one() {
+        let mut bbr = in_startup(230 * MBIT);
+        bbr.is_at_full_bandwidth = true;
+        bbr.mode = Mode::ProbeBw;
+        bbr.pacing_gain = 1.25;
+        bbr.policer = Policer::detected(55 * MBIT);
+        bbr.calculate_pacing_rate();
+        assert_eq!(bbr.pacing_rate, 55 * MBIT);
+        let bdp = 55 * MBIT * 160 / 1000;
+        assert_eq!(bbr.get_target_cwnd(2.0), 2 * bdp);
+    }
+
+    #[test]
+    fn the_drain_phase_ends_after_one_min_rtt_with_in_flight_above_the_bdp() {
+        let start = Instant::now();
+        let mut bbr = in_startup(5_000_000);
+        bbr.min_rtt = Duration::from_millis(5);
+        bbr.is_at_full_bandwidth = true;
+        bbr.enter_probe_bandwidth_mode(start);
+        bbr.current_cycle_offset = 1;
+        bbr.pacing_gain = K_PACING_GAIN[1];
+        let in_flight = 2 * bbr.get_target_cwnd(1.0);
+        bbr.update_gain_cycle_phase(start + Duration::from_millis(6), in_flight);
+        assert_eq!(bbr.pacing_gain, 1.0);
+    }
+
+    #[test]
+    fn no_pacing_rate_before_the_first_sample() {
+        let bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        assert_eq!(bbr.pacing_rate(), None);
+    }
+}

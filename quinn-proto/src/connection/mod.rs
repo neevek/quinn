@@ -619,6 +619,7 @@ impl Connection {
                         bytes_to_send,
                         self.path.current_mtu(),
                         self.path.congestion.window(),
+                        self.path.congestion.pacing_rate(),
                         now,
                     ) {
                         self.timers.set(Timer::Pacing, delay);
@@ -1528,6 +1529,17 @@ impl Connection {
 
         // Must be called before crypto/pto_count are clobbered
         self.detect_lost_packets(now, space, true);
+        let oldest = self
+            .spaces
+            .iter()
+            .filter_map(|space| {
+                space
+                    .sent_packets
+                    .first_key_value()
+                    .map(|(_, packet)| packet.time_sent)
+            })
+            .min();
+        self.path.congestion.on_oldest_outstanding(oldest);
 
         if self.peer_completed_address_validation() {
             self.pto_count = 0;
