@@ -1,5 +1,5 @@
 use std::{
-    collections::{VecDeque, hash_map},
+    collections::{BTreeMap, VecDeque, hash_map},
     convert::TryFrom,
     mem,
 };
@@ -104,10 +104,18 @@ pub struct StreamsState {
     pub(super) pending: PendingStreamsQueue,
 
     events: VecDeque<StreamEvent>,
-    /// Streams blocked on connection-level flow control or stream window space
+    /// Streams blocked on connection-level flow control or send window space, keyed by
+    /// when each began waiting
     ///
-    /// Streams are only added to this list when a write fails.
-    pub(super) connection_blocked: Vec<StreamId>,
+    /// Streams are only added when a write fails, and are woken longest-waiting first.
+    /// Every waiter is woken when credit frees and the first to run takes it, so a stream
+    /// keeps its position until it writes: requeued in order of failure (or kept as a
+    /// stack), a bulk writer that re-blocks on every write stayed ahead and took all
+    /// freed credit, and streams behind it could wait indefinitely.
+    pub(super) connection_blocked: BlockedStreams,
+    pub(super) next_blocked_seq: u64,
+    write_grant: Option<WriteGrant>,
+    wake_without_grant: bool,
     /// Connection-level flow control budget dictated by the peer
     pub(super) max_data: u64,
     /// The initial receive window
@@ -123,6 +131,8 @@ pub struct StreamsState {
     data_recvd: u64,
     /// Total quantity of unacknowledged outgoing data
     pub(super) unacked_data: u64,
+    /// Portion of unacked_data from the first STARTUP_BYTES of each stream.
+    pub(super) startup_unacked: u64,
     /// Configured upper bound for `unacked_data`.
     ///
     /// Note this may be less than `unacked_data` if the user has set a new value.
@@ -167,7 +177,10 @@ impl StreamsState {
             send_streams: 0,
             pending: PendingStreamsQueue::new(),
             events: VecDeque::new(),
-            connection_blocked: Vec::new(),
+            connection_blocked: BlockedStreams::default(),
+            next_blocked_seq: 0,
+            write_grant: None,
+            wake_without_grant: false,
             max_data: 0,
             receive_window: receive_window.into(),
             local_max_data: receive_window.into(),
@@ -175,6 +188,7 @@ impl StreamsState {
             data_sent: 0,
             data_recvd: 0,
             unacked_data: 0,
+            startup_unacked: 0,
             send_window,
             stream_receive_window: stream_receive_window.into(),
             initial_max_stream_data_uni: 0u32.into(),
@@ -244,7 +258,13 @@ impl StreamsState {
         self.pending.clear();
         self.send_streams = 0;
         self.data_sent = 0;
-        self.connection_blocked.clear();
+        self.max_data = 0;
+        self.unacked_data = 0;
+        self.startup_unacked = 0;
+        self.next_blocked_seq = 0;
+        self.write_grant = None;
+        self.wake_without_grant = false;
+        self.connection_blocked = BlockedStreams::default();
     }
 
     /// Process incoming stream frame
@@ -373,6 +393,8 @@ impl StreamsState {
         };
 
         if stream.try_stop(error_code) {
+            self.connection_blocked.remove(stream);
+            self.clear_write_grant(id);
             self.events
                 .push_back(StreamEvent::Stopped { id, error_code });
             self.on_stream_frame(false, id);
@@ -558,11 +580,11 @@ impl StreamsState {
 
             // Pop the stream of the highest priority that currently has pending data
             // If the stream still has some pending data left after writing, it will be reinserted, otherwise not
-            let Some(stream) = self.pending.pop() else {
+            let Some((entry, prefix)) = self.pending.pop(fair) else {
                 break;
             };
 
-            let id = stream.id;
+            let id = entry.id;
 
             let stream = match self.send.get_mut(&id).and_then(|s| s.as_mut()) {
                 Some(s) => s,
@@ -575,6 +597,17 @@ impl StreamsState {
             // check for them explicitly.
             if stream.is_reset() {
                 continue;
+            }
+            if prefix && !stream.pending.next_is_prefix() {
+                self.pending.streams.push(entry);
+                continue;
+            }
+            if fair {
+                self.pending.prefix_frames = if prefix {
+                    self.pending.prefix_frames.saturating_add(1)
+                } else {
+                    0
+                };
             }
 
             // Now that we know the `StreamId`, we can better account for how many bytes
@@ -593,7 +626,7 @@ impl StreamsState {
                 // so that the other streams will have a chance to write data
                 // before we touch this stream again.
                 if fair {
-                    self.pending.push_pending(id, stream.priority);
+                    self.pending.push_pending(id, stream);
                 } else {
                     self.pending.reinsert_pending(id, stream.priority);
                 }
@@ -658,7 +691,27 @@ impl StreamsState {
             return;
         }
         let id = frame.id;
-        self.unacked_data -= frame.offsets.end - frame.offsets.start;
+        let acked = frame.offsets.end - frame.offsets.start;
+        let requeue = stream.connection_blocked && (!stream.bulk_flight || stream.unacked == acked);
+        if requeue {
+            self.connection_blocked.unqueue(stream);
+        }
+        self.unacked_data -= acked;
+        stream.unacked -= acked;
+        if !stream.bulk_flight {
+            self.startup_unacked -= acked;
+        }
+        if stream.unacked == 0 {
+            stream.bulk_flight = false;
+        }
+        if requeue {
+            queue_connection_blocked(
+                &mut self.connection_blocked,
+                &mut self.next_blocked_seq,
+                stream,
+                id,
+            );
+        }
         if !stream.ack(frame) {
             // The stream is unfinished or may still need retransmits
             return;
@@ -675,11 +728,18 @@ impl StreamsState {
             None => return,
             Some(x) => x,
         };
-        if !stream.is_pending() {
-            self.pending.push_pending(frame.id, stream.priority);
-        }
+        let was_pending = stream.is_pending();
+        let was_prefix = cfg!(feature = "interactive-streams") && stream.pending.next_is_prefix();
         stream.fin_pending |= frame.fin;
         stream.pending.retransmit(frame.offsets);
+        if !was_pending {
+            self.pending.push_pending(frame.id, stream);
+        } else if cfg!(feature = "interactive-streams")
+            && !was_prefix
+            && stream.pending.next_is_prefix()
+        {
+            self.pending.promote_prefix(frame.id);
+        }
     }
 
     pub(crate) fn retransmit_all_for_0rtt(&mut self) {
@@ -695,10 +755,13 @@ impl StreamsState {
                     // this stream
                     continue;
                 }
-                if !stream.is_pending() {
-                    self.pending.push_pending(id, stream.priority);
-                }
+                let was_pending = stream.is_pending();
                 stream.pending.retransmit_all_for_0rtt();
+                if !was_pending {
+                    self.pending.push_pending(id, stream);
+                } else if cfg!(feature = "interactive-streams") {
+                    self.pending.promote_prefix(id);
+                }
             }
         }
     }
@@ -740,7 +803,7 @@ impl StreamsState {
             ));
         }
 
-        let write_limit = self.write_limit();
+        let limits = self.writer_limits(id);
         let max_send_data = self.max_send_data(id);
         if let Some(ss) = self
             .send
@@ -748,14 +811,18 @@ impl StreamsState {
             .map(get_or_insert_send(max_send_data))
         {
             if ss.increase_max_data(offset) {
-                if write_limit > 0 {
+                if limits.for_stream(ss) > 0 {
                     self.events.push_back(StreamEvent::Writable { id });
-                } else if !ss.connection_blocked {
+                } else {
                     // The stream is still blocked on the connection flow control
                     // window. In order to get unblocked when the window relaxes
                     // it needs to be in the connection blocked list.
-                    ss.connection_blocked = true;
-                    self.connection_blocked.push(id);
+                    queue_connection_blocked(
+                        &mut self.connection_blocked,
+                        &mut self.next_blocked_seq,
+                        ss,
+                        id,
+                    );
                 }
             }
         } else if id.initiator() == self.side && self.is_local_unopened(id) {
@@ -776,6 +843,151 @@ impl StreamsState {
             .min(self.send_window.saturating_sub(self.unacked_data))
     }
 
+    pub(super) fn write_limits(&self) -> WriteLimits {
+        // A hot writer can reclaim every ACK before a newly woken writer runs.
+        // Keep room for short requests inside the configured memory ceiling.
+        let reserve = (self.send_window / 32).min(256 * 1024);
+        let class_cap = self.send_window - reserve;
+        WriteLimits {
+            shared: self.write_limit(),
+            startup: class_cap.saturating_sub(self.startup_unacked),
+            bulk: class_cap.saturating_sub(self.unacked_data - self.startup_unacked),
+        }
+    }
+
+    pub(super) fn writer_limits(&self, id: StreamId) -> WriteLimits {
+        let mut limits = self.write_limits();
+        if let Some(grant) = self.write_grant {
+            if grant.owner == id {
+                limits.shared = limits.shared.min(grant.bytes);
+            } else {
+                limits.reserve(grant);
+            }
+        }
+        limits
+    }
+
+    pub(super) fn clear_write_grant(&mut self, id: StreamId) {
+        if self.write_grant.is_some_and(|grant| grant.owner == id) {
+            self.write_grant = None;
+        }
+    }
+
+    pub(crate) fn has_write_grant(&self) -> bool {
+        self.write_grant.is_some()
+    }
+
+    pub(crate) fn expire_write_grant(&mut self) {
+        let Some(grant) = self.write_grant.take() else {
+            return;
+        };
+        // Canceled write futures may leave any number of waiters behind.
+        // Give live tasks one open wakeup before reserving more credit.
+        self.wake_without_grant = true;
+        if !grant.notified {
+            if let Some(stream) = self.send.get_mut(&grant.owner).and_then(Option::as_mut) {
+                queue_connection_blocked(
+                    &mut self.connection_blocked,
+                    &mut self.next_blocked_seq,
+                    stream,
+                    grant.owner,
+                );
+            }
+        }
+    }
+
+    // Reserve shared credit before waking tasks. If both classes are waiting,
+    // a heartbeat must be able to win even when MAX_DATA grows one byte at a time.
+    pub(crate) fn grant_waiting_writer(&mut self) -> bool {
+        if std::mem::take(&mut self.wake_without_grant) {
+            return false;
+        }
+        if self.write_grant.is_some()
+            || (self.connection_blocked.bulk.is_empty()
+                && self.connection_blocked.promotions.is_empty())
+        {
+            return false;
+        }
+        let limits = self.write_limits();
+        if limits.shared == 0 || limits.bulk == 0 {
+            return false;
+        }
+        const QUANTUM: u64 = 16 * 1024;
+        self.connection_blocked.promote_ready(limits.bulk);
+        let candidate = |id: StreamId, bulk: bool| {
+            let stream = self.send.get(&id)?.as_ref()?;
+            if !stream.is_writable()
+                || stream.stop_reason.is_some()
+                || (bulk && stream.pending.queued_unsent() >= QUANTUM)
+            {
+                return None;
+            }
+            let bytes = limits
+                .for_stream(stream)
+                .min(stream.max_data.saturating_sub(stream.offset()))
+                .min(stream.requested)
+                .min(QUANTUM);
+            if bytes == 0 {
+                return None;
+            }
+            let cost = if bulk && !stream.bulk_flight {
+                stream.unacked
+            } else {
+                0
+            };
+            Some(WriteGrant {
+                owner: id,
+                bytes,
+                bulk,
+                class_credit: cost + bytes,
+                notified: false,
+            })
+        };
+        let bulk = self
+            .connection_blocked
+            .bulk
+            .iter()
+            .find_map(|(&seq, &id)| Some((seq, candidate(id, true)?)));
+        let Some((seq, bulk)) = bulk else {
+            return false;
+        };
+        let startup = if limits.startup > 0 {
+            self.connection_blocked
+                .startup
+                .iter()
+                .find_map(|(&seq, &id)| Some((seq, candidate(id, false)?)))
+        } else {
+            None
+        };
+        // A lone active bulk writer has no competition for its own ACKs.
+        if startup.is_none()
+            && self.connection_blocked.bulk.len() == 1
+            && self.connection_blocked.promotions.is_empty()
+            && self.send[&bulk.owner].as_ref().is_some_and(|s| {
+                s.bulk_flight && s.unacked == self.unacked_data - self.startup_unacked
+            })
+        {
+            return false;
+        }
+        let grant = match startup {
+            Some((older, short)) if older < seq => short,
+            _ => bulk,
+        };
+        let owner = self
+            .send
+            .get_mut(&grant.owner)
+            .and_then(Option::as_mut)
+            .expect("selected live writer");
+        self.connection_blocked.unqueue(owner);
+        self.write_grant = Some(grant);
+        true
+    }
+
+    #[cfg(test)]
+    fn bulk_write_limit(&self) -> u64 {
+        self.write_limits().bulk.min(self.write_limit())
+    }
+
     /// Yield stream events
     pub(crate) fn poll(&mut self) -> Option<StreamEvent> {
         if let Some(dir) = Dir::iter().find(|&i| mem::replace(&mut self.opened[i as usize], false))
@@ -783,8 +995,16 @@ impl StreamsState {
             return Some(StreamEvent::Opened { dir });
         }
 
-        if self.write_limit() > 0 {
-            while let Some(id) = self.connection_blocked.pop() {
+        let mut limits = self.write_limits();
+        if let Some(grant) = self.write_grant.as_mut().filter(|grant| !grant.notified) {
+            grant.notified = true;
+            return Some(StreamEvent::Writable { id: grant.owner });
+        }
+        if let Some(grant) = self.write_grant {
+            limits.reserve(grant);
+        }
+        if limits.shared > 0 {
+            while let Some(id) = self.connection_blocked.pop(limits.startup > 0, limits.bulk) {
                 let stream = match self.send.get_mut(&id).and_then(|s| s.as_mut()) {
                     None => continue,
                     Some(s) => s,
@@ -792,6 +1012,18 @@ impl StreamsState {
 
                 debug_assert!(stream.connection_blocked);
                 stream.connection_blocked = false;
+
+                // A promotion which fit before the grant may no longer fit
+                // in the surplus. Put it back at its original sequence number.
+                if limits.for_stream(stream) == 0 {
+                    queue_connection_blocked(
+                        &mut self.connection_blocked,
+                        &mut self.next_blocked_seq,
+                        stream,
+                        id,
+                    );
+                    continue;
+                }
 
                 // If it's no longer sensible to write to a stream (even to detect an error) then don't
                 // report it.
@@ -980,6 +1212,137 @@ pub(super) fn get_or_insert_recv(
         opt.get_or_insert_with(|| StreamRecv::Open(Recv::new(initial_max_data)))
             .as_open_recv_mut()
             .unwrap()
+    }
+}
+
+// An idle stream may begin another short flight, regardless of lifetime offset.
+pub(super) const STARTUP_BYTES: u64 = 32 * 1024;
+
+#[derive(Clone, Copy)]
+struct WriteGrant {
+    owner: StreamId,
+    bytes: u64,
+    bulk: bool,
+    class_credit: u64,
+    notified: bool,
+}
+
+pub(super) struct WriteLimits {
+    shared: u64,
+    startup: u64,
+    bulk: u64,
+}
+
+impl WriteLimits {
+    fn reserve(&mut self, grant: WriteGrant) {
+        // MAX_DATA and the local window are shared by both classes.
+        self.shared = self.shared.saturating_sub(grant.bytes);
+        let class = if grant.bulk {
+            &mut self.bulk
+        } else {
+            &mut self.startup
+        };
+        *class = class.saturating_sub(grant.class_credit);
+    }
+
+    pub(super) fn for_stream(&self, stream: &Send) -> u64 {
+        let credit = if !stream.wants_bulk() {
+            self.startup
+        } else if stream.bulk_flight {
+            self.bulk
+        } else {
+            self.bulk.saturating_sub(stream.unacked)
+        };
+        self.shared.min(credit)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct BlockedStreams {
+    startup: BTreeMap<u64, StreamId>,
+    bulk: BTreeMap<u64, StreamId>,
+    // A promotion must move the outstanding short flight before admitting another byte.
+    promotions: BTreeMap<(u64, u64), StreamId>,
+}
+
+impl BlockedStreams {
+    pub(super) fn unqueue(&mut self, stream: &mut Send) {
+        if !mem::take(&mut stream.connection_blocked) {
+            return;
+        }
+        let seq = stream.blocked_since.unwrap();
+        if stream.wants_bulk() {
+            self.bulk.remove(&seq);
+            if !stream.bulk_flight {
+                self.promotions.remove(&(stream.unacked, seq));
+            }
+        } else {
+            self.startup.remove(&seq);
+        }
+    }
+
+    pub(super) fn remove(&mut self, stream: &mut Send) {
+        self.unqueue(stream);
+        stream.blocked_since = None;
+    }
+
+    fn promote_ready(&mut self, bulk_credit: u64) {
+        while let Some((&(cost, seq), &id)) = self.promotions.first_key_value() {
+            if cost >= bulk_credit {
+                break;
+            }
+            self.promotions.pop_first();
+            self.bulk.insert(seq, id);
+        }
+    }
+
+    fn pop(&mut self, allow_startup: bool, bulk_credit: u64) -> Option<StreamId> {
+        self.promote_ready(bulk_credit);
+        let allow_bulk = bulk_credit > 0;
+        // Preserve the oldest-waiter order across both queues whenever both
+        // classes can write. With only reserved credit, leave bulk writers asleep.
+        let bulk_first = allow_bulk
+            && self.bulk.first_key_value().is_some_and(|(bulk, _)| {
+                !allow_startup
+                    || self
+                        .startup
+                        .first_key_value()
+                        .map_or(true, |(start, _)| bulk < start)
+            });
+        let queue = if bulk_first {
+            &mut self.bulk
+        } else if allow_startup {
+            &mut self.startup
+        } else {
+            return None;
+        };
+        queue.pop_first().map(|(_, id)| id)
+    }
+}
+
+/// Adds a stream whose write failed for lack of connection-level credit to the queue,
+/// at its original position if it was already waiting.
+pub(super) fn queue_connection_blocked(
+    queue: &mut BlockedStreams,
+    next_seq: &mut u64,
+    stream: &mut Send,
+    id: StreamId,
+) {
+    if stream.connection_blocked {
+        return;
+    }
+    let seq = *stream.blocked_since.get_or_insert_with(|| {
+        let seq = *next_seq;
+        *next_seq += 1;
+        seq
+    });
+    stream.connection_blocked = true;
+    if !stream.wants_bulk() {
+        queue.startup.insert(seq, id);
+    } else if stream.bulk_flight || stream.unacked == 0 {
+        queue.bulk.insert(seq, id);
+    } else {
+        queue.promotions.insert((stream.unacked, seq), id);
     }
 }
 
@@ -1978,8 +2341,8 @@ mod tests {
             conn_state: &conn_state,
         };
 
-        // Check that the stream accepts `initial_send_window` bytes
-        let initial_send_len = initial_send_window as usize;
+        // A bulk stream fills its portion of the initial window.
+        let initial_send_len = stream.state.bulk_write_limit() as usize;
         let data = vec![0xFFu8; initial_send_len];
 
         assert_eq!(stream.write(&data), Ok(initial_send_len));
@@ -1994,8 +2357,8 @@ mod tests {
             Some(StreamEvent::Writable { id: stream_id })
         );
 
-        // Check that the stream accepts the exact same amount of data again
-        assert_eq!(stream.write(&data), Ok(initial_send_len));
+        let additional = (larger_send_window - initial_send_window) * 31 / 32;
+        assert_eq!(stream.write(&data), Ok(additional as usize));
         assert_eq!(stream.write(&data), Err(WriteError::Blocked));
 
         assert_eq!(stream.state.poll(), None);
@@ -2003,7 +2366,7 @@ mod tests {
         // Ack the data
         stream.state.received_ack_of(frame::StreamMeta {
             id: stream_id,
-            offsets: 0..larger_send_window,
+            offsets: 0..initial_send_len as u64 + additional,
             fin: false,
         });
 
@@ -2012,10 +2375,1010 @@ mod tests {
             Some(StreamEvent::Writable { id: stream_id })
         );
 
-        // Check that our full send window is available again
+        // The full bulk allowance is available again.
         assert_eq!(stream.write(&data), Ok(initial_send_len));
-        assert_eq!(stream.write(&data), Ok(initial_send_len));
+        assert_eq!(
+            stream.write(&data),
+            Ok((larger_send_window * 31 / 32) as usize - initial_send_len)
+        );
         assert_eq!(stream.write(&data), Err(WriteError::Blocked));
+    }
+
+    #[test]
+    fn freed_credit_wakes_the_longest_blocked_stream_first() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_data: VarInt::MAX,
+            initial_max_stream_data_uni: VarInt::MAX,
+            initial_max_streams_uni: VarInt::from_u32(100),
+            ..TransportParameters::default()
+        });
+        let mut retransmits = Retransmits::default();
+        let conn_state = ConnState::Established;
+        let open = |state: &mut StreamsState| {
+            Streams {
+                state,
+                conn_state: &conn_state,
+            }
+            .open(Dir::Uni)
+            .unwrap()
+        };
+        let control = open(&mut server);
+        let bulk = open(&mut server);
+        let window = server.send_window / 2;
+        server.max_data = window;
+
+        let mut write = |state: &mut StreamsState, id, len: u64| {
+            SendStream {
+                id,
+                state,
+                pending: &mut retransmits,
+                conn_state: &conn_state,
+            }
+            .write(&vec![0; len as usize])
+        };
+        assert_eq!(write(&mut server, bulk, window), Ok(window as usize));
+        assert_eq!(write(&mut server, control, 8), Err(WriteError::Blocked));
+        assert_eq!(write(&mut server, bulk, window), Err(WriteError::Blocked));
+
+        server.received_ack_of(frame::StreamMeta {
+            id: bulk,
+            offsets: 0..window,
+            fin: false,
+        });
+        server.received_max_data((2 * window).try_into().unwrap());
+        assert_eq!(server.poll(), Some(StreamEvent::Writable { id: control }));
+        assert_eq!(server.poll(), Some(StreamEvent::Writable { id: bulk }));
+
+        // Both were woken; the bulk writer runs first, takes all the credit and blocks
+        // again, then the control write fails. The control stream must still come first
+        // the next time credit frees.
+        assert_eq!(write(&mut server, bulk, window), Ok(window as usize));
+        assert_eq!(write(&mut server, bulk, window), Err(WriteError::Blocked));
+        assert_eq!(write(&mut server, control, 8), Err(WriteError::Blocked));
+        server.received_ack_of(frame::StreamMeta {
+            id: bulk,
+            offsets: window..2 * window,
+            fin: false,
+        });
+        server.received_max_data((3 * window).try_into().unwrap());
+        assert_eq!(server.poll(), Some(StreamEvent::Writable { id: control }));
+        assert_eq!(server.poll(), Some(StreamEvent::Writable { id: bulk }));
+        assert_eq!(write(&mut server, control, 8), Ok(8));
+    }
+
+    #[test]
+    fn a_stream_reset_while_queued_does_not_take_its_turn() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_data: VarInt::MAX,
+            initial_max_stream_data_uni: VarInt::MAX,
+            initial_max_streams_uni: VarInt::from_u32(100),
+            ..TransportParameters::default()
+        });
+        let mut retransmits = Retransmits::default();
+        let conn_state = ConnState::Established;
+        let open = |state: &mut StreamsState| {
+            Streams {
+                state,
+                conn_state: &conn_state,
+            }
+            .open(Dir::Uni)
+            .unwrap()
+        };
+        let bulk = open(&mut server);
+        let reset = open(&mut server);
+        let waiting = open(&mut server);
+        let window = server.bulk_write_limit();
+        let reserved = server.send_window - window;
+        let other = open(&mut server);
+        let mut write = |state: &mut StreamsState, id, len: u64| {
+            SendStream {
+                id,
+                state,
+                pending: &mut retransmits,
+                conn_state: &conn_state,
+            }
+            .write(&vec![0; len as usize])
+        };
+        assert_eq!(write(&mut server, bulk, window), Ok(window as usize));
+        assert_eq!(write(&mut server, other, reserved), Ok(reserved as usize));
+        assert_eq!(write(&mut server, reset, 8), Err(WriteError::Blocked));
+        assert_eq!(write(&mut server, waiting, 8), Err(WriteError::Blocked));
+        SendStream {
+            id: reset,
+            state: &mut server,
+            pending: &mut Retransmits::default(),
+            conn_state: &conn_state,
+        }
+        .reset(VarInt::from_u32(0))
+        .unwrap();
+
+        server.received_ack_of(frame::StreamMeta {
+            id: bulk,
+            offsets: 0..window,
+            fin: false,
+        });
+        assert_eq!(server.poll(), Some(StreamEvent::Writable { id: waiting }));
+        assert_eq!(server.poll(), None);
+        assert_eq!(write(&mut server, waiting, 8), Ok(8));
+    }
+
+    #[test]
+    fn new_streams_share_reserved_credit_while_a_bulk_writer_is_blocked() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_data: VarInt::MAX,
+            initial_max_stream_data_uni: VarInt::MAX,
+            initial_max_streams_uni: 3u32.into(),
+            ..TransportParameters::default()
+        });
+        let state = ConnState::Established;
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &state,
+        };
+        let bulk = streams.open(Dir::Uni).unwrap();
+        let short = streams.open(Dir::Uni).unwrap();
+        let next = streams.open(Dir::Uni).unwrap();
+        let mut retransmits = Retransmits::default();
+        let mut write = |server: &mut StreamsState, id, size| {
+            SendStream {
+                id,
+                state: server,
+                conn_state: &state,
+                pending: &mut retransmits,
+            }
+            .write(&vec![0; size])
+        };
+        let total = server.send_window as usize;
+        let limit = server.bulk_write_limit() as usize;
+        assert_eq!(
+            write(&mut server, bulk, STARTUP_BYTES as usize),
+            Ok(STARTUP_BYTES as usize)
+        );
+        server.received_ack_of(frame::StreamMeta {
+            id: bulk,
+            offsets: 0..STARTUP_BYTES,
+            fin: false,
+        });
+        assert_eq!(write(&mut server, bulk, total), Ok(limit));
+        assert_eq!(write(&mut server, bulk, 1), Err(WriteError::Blocked));
+        assert_eq!(server.poll(), None);
+        assert_eq!(write(&mut server, short, total - limit), Ok(total - limit));
+        assert_eq!(write(&mut server, next, 1), Err(WriteError::Blocked));
+        assert_eq!(server.unacked_data as usize, total);
+
+        server.received_ack_of(frame::StreamMeta {
+            id: short,
+            offsets: 0..8,
+            fin: false,
+        });
+        assert_eq!(server.poll(), Some(StreamEvent::Writable { id: next }));
+        assert_eq!(server.poll(), None);
+        assert_eq!(write(&mut server, next, 16), Ok(8));
+        assert_eq!(server.unacked_data as usize, total);
+        // A bulk ACK wakes a bulk writer even while all startup credit is occupied.
+        server.received_ack_of(frame::StreamMeta {
+            id: bulk,
+            offsets: STARTUP_BYTES..STARTUP_BYTES + 1,
+            fin: false,
+        });
+        assert_eq!(server.poll(), Some(StreamEvent::Writable { id: bulk }));
+        assert_eq!(write(&mut server, bulk, 1), Ok(1));
+    }
+
+    #[test]
+    fn rejected_early_data_releases_its_unacknowledged_send_credit() {
+        let mut server = make(Side::Client);
+        server.set_params(&TransportParameters {
+            initial_max_data: VarInt::MAX,
+            initial_max_stream_data_uni: VarInt::MAX,
+            initial_max_streams_uni: 2u32.into(),
+            ..TransportParameters::default()
+        });
+        let state = ConnState::Established;
+        let mut pending = Retransmits::default();
+        let limit = server.bulk_write_limit() as usize;
+        for _ in 0..2 {
+            server.received_max_data(VarInt::MAX);
+            let id = Streams {
+                state: &mut server,
+                conn_state: &state,
+            }
+            .open(Dir::Uni)
+            .unwrap();
+            let mut stream = SendStream {
+                id,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &state,
+            };
+            assert_eq!(stream.write(&vec![0; limit]), Ok(limit));
+            server.zero_rtt_rejected();
+            assert_eq!(server.max_data, 0);
+        }
+    }
+
+    #[test]
+    fn a_stopped_bulk_writer_observes_the_error_without_more_credit() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_data: VarInt::MAX,
+            initial_max_stream_data_uni: VarInt::MAX,
+            initial_max_streams_uni: 1u32.into(),
+            ..TransportParameters::default()
+        });
+        let state = ConnState::Established;
+        let id = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .open(Dir::Uni)
+        .unwrap();
+        let mut pending = Retransmits::default();
+        let limit = server.bulk_write_limit() as usize;
+        let mut stream = SendStream {
+            id,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        assert_eq!(stream.write(&vec![0; limit]), Ok(limit));
+        stream.state.received_stop_sending(id, 42u32.into());
+        assert_eq!(stream.write(&[0]), Err(WriteError::Stopped(42u32.into())));
+    }
+
+    #[test]
+    fn startup_credit_respects_peer_limit_and_ends_at_prefix_boundary() {
+        let mut server = make(Side::Server);
+        server.set_send_window(8 * 1024 * 1024);
+        server.set_params(&TransportParameters {
+            initial_max_data: VarInt::MAX,
+            initial_max_stream_data_uni: VarInt::MAX,
+            initial_max_streams_uni: 2u32.into(),
+            ..TransportParameters::default()
+        });
+        let state = ConnState::Established;
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &state,
+        };
+        let bulk = streams.open(Dir::Uni).unwrap();
+        let short = streams.open(Dir::Uni).unwrap();
+        let mut pending = Retransmits::default();
+        let mut write = |state: &mut StreamsState, id, len| {
+            SendStream {
+                id,
+                state,
+                conn_state: &ConnState::Established,
+                pending: &mut pending,
+            }
+            .write(&vec![0; len])
+        };
+        let bulk_limit = server.bulk_write_limit() as usize;
+        assert_eq!(
+            write(&mut server, bulk, STARTUP_BYTES as usize),
+            Ok(STARTUP_BYTES as usize)
+        );
+        server.received_ack_of(frame::StreamMeta {
+            id: bulk,
+            offsets: 0..STARTUP_BYTES,
+            fin: false,
+        });
+        server.max_data = STARTUP_BYTES + bulk_limit as u64 + 7;
+        assert_eq!(write(&mut server, bulk, bulk_limit), Ok(bulk_limit));
+        assert_eq!(write(&mut server, short, 100), Ok(7));
+        assert_eq!(write(&mut server, short, 1), Err(WriteError::Blocked));
+        server.received_max_data(VarInt::MAX);
+        // Retry before consuming the Writable event. The stream changes queues
+        // at the prefix boundary and must not receive a stale startup wake.
+        assert_eq!(
+            write(&mut server, short, STARTUP_BYTES as usize - 7),
+            Ok(STARTUP_BYTES as usize - 7)
+        );
+        assert_eq!(write(&mut server, short, 1), Err(WriteError::Blocked));
+        assert_eq!(server.poll(), None);
+        server.received_ack_of(frame::StreamMeta {
+            id: bulk,
+            offsets: STARTUP_BYTES..2 * STARTUP_BYTES + 1,
+            fin: false,
+        });
+        assert_eq!(server.poll(), Some(StreamEvent::Writable { id: short }));
+        assert_eq!(write(&mut server, short, 2), Ok(1));
+    }
+
+    #[cfg(feature = "interactive-streams")]
+    #[test]
+    fn prefix_rotation_keeps_explicit_priority_and_services_bulk() {
+        let mut s = make(Side::Server);
+        s.set_params(&TransportParameters {
+            initial_max_data: VarInt::MAX,
+            initial_max_stream_data_uni: VarInt::MAX,
+            initial_max_streams_uni: 4u32.into(),
+            ..TransportParameters::default()
+        });
+        let bulk = credit_test_stream(&mut s);
+        credit_test_write(&mut s, bulk, 256 * 1024).unwrap();
+        // Establish this stream, including its early contiguous ACKs.
+        let frame = |s: &mut StreamsState, fair| {
+            s.write_stream_frames(&mut Vec::new(), 1000, fair).remove(0)
+        };
+        while s.send[&bulk].as_ref().unwrap().pending.next_is_prefix() {
+            let m = frame(&mut s, true);
+            s.received_ack_of(m);
+        }
+        assert_eq!(frame(&mut s, true).id, bulk);
+        let first = credit_test_stream(&mut s);
+        credit_test_write(&mut s, first, 32768).unwrap();
+        // Disabling fairness uses the original queue order, even across classes.
+        assert_eq!(s.pending.pop(false).unwrap().0.id, bulk);
+        s.pending
+            .push_pending(bulk, s.send[&bulk].as_ref().unwrap());
+        let mut selected = Vec::new();
+        for _ in 0..8 {
+            selected.push(frame(&mut s, true).id);
+        }
+        assert_eq!(
+            selected,
+            [first, first, first, bulk, first, first, first, bulk]
+        );
+        let urgent = credit_test_stream(&mut s);
+        SendStream {
+            id: urgent,
+            state: &mut s,
+            pending: &mut Retransmits::default(),
+            conn_state: &ConnState::Established,
+        }
+        .set_priority(10)
+        .unwrap();
+        credit_test_write(&mut s, urgent, 8192).unwrap();
+        assert_eq!(frame(&mut s, true).id, urgent);
+    }
+
+    #[cfg(feature = "interactive-streams")]
+    #[test]
+    fn lost_prefix_is_promoted_without_boosting_the_stream_tail() {
+        let mut s = make(Side::Server);
+        s.set_params(&TransportParameters {
+            initial_max_data: VarInt::MAX,
+            initial_max_stream_data_uni: VarInt::MAX,
+            initial_max_streams_uni: 2u32.into(),
+            ..TransportParameters::default()
+        });
+        let id = credit_test_stream(&mut s);
+        credit_test_write(&mut s, id, 128 * 1024).unwrap();
+        let frame =
+            |s: &mut StreamsState| s.write_stream_frames(&mut Vec::new(), 1000, true).remove(0);
+        let first = frame(&mut s);
+        while s.send[&id].as_ref().unwrap().pending.next_is_prefix() {
+            let later = frame(&mut s);
+            s.received_ack_of(later);
+        }
+        assert!(s.pending.streams.iter().any(|x| x.id == id));
+        s.retransmit(first.clone());
+        assert!(s.pending.prefixes.iter().any(|x| x.id == id));
+        assert_eq!(frame(&mut s).offsets, first.offsets);
+        assert!(!s.send[&id].as_ref().unwrap().pending.next_is_prefix());
+    }
+
+    #[test]
+    fn heartbeat_progresses_with_two_bulk_waiters() {
+        let mut s = credit_test_state();
+        let short = credit_test_stream(&mut s);
+        let a = credit_test_stream(&mut s);
+        let b = credit_test_stream(&mut s);
+        s.max_data = 0;
+        for id in [a, b] {
+            assert_eq!(
+                credit_test_write(&mut s, id, 65536),
+                Err(WriteError::Blocked)
+            );
+        }
+        assert_eq!(
+            credit_test_write(&mut s, short, 32),
+            Err(WriteError::Blocked)
+        );
+        for _ in 0..128 {
+            s.received_max_data((s.data_sent + 1024).try_into().unwrap());
+            s.grant_waiting_writer();
+            let mut writers = Vec::new();
+            while let Some(StreamEvent::Writable { id }) = s.poll() {
+                if id == short {
+                    if credit_test_write(&mut s, short, 32).is_ok() {
+                        return;
+                    }
+                } else {
+                    writers.push(id);
+                }
+            }
+            for id in writers {
+                if credit_test_write(&mut s, id, 65536).is_ok() {
+                    let frames = s.write_stream_frames(&mut Vec::new(), 1200, true);
+                    for f in frames {
+                        s.received_ack_of(f);
+                    }
+                    assert_eq!(
+                        credit_test_write(&mut s, id, 65536),
+                        Err(WriteError::Blocked)
+                    );
+                }
+            }
+        }
+        panic!("32-byte heartbeat still blocked after 128 grants");
+    }
+
+    #[test]
+    fn single_byte_grants_alternate_despite_opposite_poll_order() {
+        for short_first in [true, false] {
+            let mut s = credit_test_state();
+            let short = credit_test_stream(&mut s);
+            let bulk = credit_test_stream(&mut s);
+            s.max_data = 0;
+            let mut order = if short_first {
+                [short, bulk]
+            } else {
+                [bulk, short]
+            };
+            let size = |id| if id == short { 32 } else { 65536 };
+            for id in order {
+                assert_eq!(
+                    credit_test_write(&mut s, id, size(id)),
+                    Err(WriteError::Blocked)
+                );
+            }
+            for n in 1..=32u32 {
+                s.received_max_data(n.into());
+                assert!(s.grant_waiting_writer());
+                let [owner, other] = order;
+                assert_eq!(s.poll(), Some(StreamEvent::Writable { id: owner }));
+                assert_eq!(s.poll(), None);
+                assert_eq!(
+                    credit_test_write(&mut s, other, size(other)),
+                    Err(WriteError::Blocked)
+                );
+                assert_eq!(credit_test_write(&mut s, owner, size(owner)), Ok(1));
+                assert_eq!(
+                    credit_test_write(&mut s, owner, size(owner)),
+                    Err(WriteError::Blocked)
+                );
+                order.swap(0, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn abandoned_short_grant_releases_peer_credit() {
+        for reset in [false, true] {
+            let mut s = credit_test_state();
+            let short = credit_test_stream(&mut s);
+            let bulk = credit_test_stream(&mut s);
+            s.max_data = 0;
+            assert_eq!(
+                credit_test_write(&mut s, short, 32),
+                Err(WriteError::Blocked)
+            );
+            assert_eq!(
+                credit_test_write(&mut s, bulk, 65536),
+                Err(WriteError::Blocked)
+            );
+            s.received_max_data(32u32.into());
+            assert!(s.grant_waiting_writer());
+            assert_eq!(s.poll(), Some(StreamEvent::Writable { id: short }));
+            assert_eq!(s.poll(), None);
+            if reset {
+                SendStream {
+                    id: short,
+                    state: &mut s,
+                    conn_state: &ConnState::Established,
+                    pending: &mut Retransmits::default(),
+                }
+                .reset(0u32.into())
+                .unwrap();
+            } else {
+                s.expire_write_grant();
+            }
+            assert_eq!(s.poll(), Some(StreamEvent::Writable { id: bulk }));
+            assert_eq!(credit_test_write(&mut s, bulk, 65536), Ok(32));
+        }
+    }
+
+    fn credit_test_state() -> StreamsState {
+        let mut s = make(Side::Server);
+        s.set_params(&TransportParameters {
+            initial_max_data: VarInt::MAX,
+            initial_max_stream_data_uni: VarInt::MAX,
+            initial_max_streams_uni: 64u32.into(),
+            ..TransportParameters::default()
+        });
+        s
+    }
+
+    #[test]
+    fn short_writer_cannot_take_granted_peer_credit() {
+        let mut s = credit_test_state();
+        let bulk = credit_test_stream(&mut s);
+        let short = credit_test_stream(&mut s);
+        s.max_data = 0;
+        assert_eq!(
+            credit_test_write(&mut s, bulk, 65536),
+            Err(WriteError::Blocked)
+        );
+        for _ in 0..128 {
+            assert_eq!(
+                credit_test_write(&mut s, short, 1024),
+                Err(WriteError::Blocked)
+            );
+            s.received_max_data((s.data_sent + 1024).try_into().unwrap());
+            assert!(s.grant_waiting_writer());
+            assert_eq!(s.poll(), Some(StreamEvent::Writable { id: bulk }));
+            let wake = s.poll();
+            if wake == Some(StreamEvent::Writable { id: short }) {
+                let offset = s.data_sent;
+                if credit_test_write(&mut s, short, 1024) == Ok(1024) {
+                    let frames = s.write_stream_frames(&mut Vec::new(), 1200, true);
+                    assert_eq!(frames[0].offsets, offset..offset + 1024);
+                    s.received_ack_of(frames[0].clone());
+                }
+            }
+            if credit_test_write(&mut s, bulk, 65536).is_ok() {
+                return;
+            }
+        }
+        panic!(
+            "bulk writer got 0 bytes after 128 grants; short got {}",
+            s.data_sent
+        );
+    }
+
+    #[test]
+    fn promotion_waits_until_its_flight_fits_after_grant() {
+        let mut s = credit_test_state();
+        let active = credit_test_stream(&mut s);
+        let owner = credit_test_stream(&mut s);
+        let promoted = credit_test_stream(&mut s);
+        let cap = s.bulk_write_limit() as usize;
+        assert_eq!(credit_test_write(&mut s, active, cap), Ok(cap));
+        assert_eq!(credit_test_write(&mut s, promoted, 8192), Ok(8192));
+        for id in [owner, promoted] {
+            assert_eq!(
+                credit_test_write(&mut s, id, 65536),
+                Err(WriteError::Blocked)
+            );
+        }
+        let mut freed = 0;
+        while freed < 17000 {
+            for frame in s.write_stream_frames(&mut Vec::new(), 1200, true) {
+                if frame.id == active {
+                    freed += frame.offsets.end - frame.offsets.start;
+                    s.received_ack_of(frame);
+                }
+            }
+        }
+        assert!(s.grant_waiting_writer());
+        assert_eq!(s.poll(), Some(StreamEvent::Writable { id: owner }));
+        assert_eq!(
+            s.writer_limits(promoted)
+                .for_stream(s.send[&promoted].as_ref().unwrap()),
+            0
+        );
+        assert_eq!(
+            s.poll(),
+            None,
+            "a promotion cannot afford its existing flight"
+        );
+        s.expire_write_grant();
+        assert_eq!(s.poll(), Some(StreamEvent::Writable { id: promoted }));
+        assert!(credit_test_write(&mut s, promoted, 65536).unwrap() > 0);
+    }
+
+    #[test]
+    fn mixed_writes_and_retransmissions_conserve_credit() {
+        for mut seed in 1..=10u64 {
+            let mut rand = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (seed >> 32) as usize
+            };
+            let mut s = credit_test_state();
+            let ids: Vec<_> = (0..12).map(|_| credit_test_stream(&mut s)).collect();
+            let mut inflight = Vec::new();
+            s.set_send_window(128 * 1024);
+            s.max_data = 128 * 1024;
+            for _ in 0..10000 {
+                let id = ids[rand() % ids.len()];
+                match rand() % 12 {
+                    0..=3 => {
+                        let size = [1, 512, 16384, 32768, 32769, 65536][rand() % 6];
+                        let old = s.unacked_data;
+                        if let Ok(w) = credit_test_write(&mut s, id, size) {
+                            assert!(w > 0 && w <= size && s.data_sent <= s.max_data);
+                            assert_eq!(s.unacked_data, old + w as u64);
+                            assert!(s.unacked_data <= s.send_window);
+                        }
+                    }
+                    4..=5 => inflight.extend(s.write_stream_frames(&mut Vec::new(), 4096, true)),
+                    6..=7 if !inflight.is_empty() => {
+                        let f = inflight.swap_remove(rand() % inflight.len());
+                        if rand() % 6 == 0 {
+                            s.retransmit(f)
+                        } else {
+                            s.received_ack_of(f)
+                        }
+                    }
+                    8 => {
+                        s.grant_waiting_writer();
+                        while s.poll().is_some() {}
+                    }
+                    9 => s.expire_write_grant(),
+                    10 => s.set_send_window((rand() % 300000) as u64),
+                    _ => s.received_max_data((s.max_data + 4096).try_into().unwrap()),
+                }
+                let (mut all, mut startup) = (0, 0);
+                for st in s.send.values().flatten() {
+                    assert_eq!(st.unacked, st.pending.unacked());
+                    all += st.unacked;
+                    if !st.bulk_flight {
+                        startup += st.unacked;
+                        assert!(st.unacked <= STARTUP_BYTES);
+                    }
+                }
+                assert_eq!((s.unacked_data, s.startup_unacked), (all, startup));
+            }
+        }
+    }
+
+    fn credit_test_stream(state: &mut StreamsState) -> StreamId {
+        Streams {
+            state,
+            conn_state: &ConnState::Established,
+        }
+        .open(Dir::Uni)
+        .unwrap()
+    }
+
+    fn credit_test_write(
+        state: &mut StreamsState,
+        id: StreamId,
+        bytes: usize,
+    ) -> Result<usize, WriteError> {
+        SendStream {
+            state,
+            id,
+            conn_state: &ConnState::Established,
+            pending: &mut Retransmits::default(),
+        }
+        .write(&vec![0; bytes])
+    }
+
+    #[test]
+    fn active_bulk_flights_leave_credit_before_the_first_ack() {
+        for (window, writers) in [(1024 * 1024, 1), (2 * 1024 * 1024, 2)] {
+            let mut state = make(Side::Server);
+            state.set_send_window(window);
+            state.set_params(&TransportParameters {
+                initial_max_data: window.try_into().unwrap(),
+                initial_max_stream_data_uni: VarInt::MAX,
+                initial_max_streams_uni: 3u32.into(),
+                ..TransportParameters::default()
+            });
+            let cap = state.bulk_write_limit() as usize;
+            for _ in 0..writers {
+                let id = credit_test_stream(&mut state);
+                // A short header followed by a body must charge the whole flight as bulk.
+                assert_eq!(credit_test_write(&mut state, id, 512), Ok(512));
+                assert_eq!(
+                    credit_test_write(&mut state, id, cap / writers - 512),
+                    Ok(cap / writers - 512)
+                );
+            }
+            let short = credit_test_stream(&mut state);
+            assert_eq!(
+                credit_test_write(&mut state, short, 16 * 1024),
+                Ok(16 * 1024)
+            );
+            assert_eq!(state.startup_unacked, 16 * 1024);
+        }
+    }
+
+    #[test]
+    fn oldest_bulk_writer_can_claim_credit_or_abandon_the_write() {
+        for canceled in [false, true] {
+            for peer_limited in [false, true] {
+                let mut s = make(Side::Server);
+                s.set_send_window(1024 * 1024);
+                s.set_params(&TransportParameters {
+                    initial_max_data: VarInt::MAX,
+                    initial_max_stream_data_uni: VarInt::MAX,
+                    initial_max_streams_uni: 3u32.into(),
+                    ..TransportParameters::default()
+                });
+                let incumbent = credit_test_stream(&mut s);
+                let waiting = credit_test_stream(&mut s);
+                let also_waiting = credit_test_stream(&mut s);
+                let cap = if peer_limited {
+                    s.max_data = 128 * 1024;
+                    s.max_data
+                } else {
+                    s.bulk_write_limit()
+                };
+                assert_eq!(
+                    credit_test_write(&mut s, incumbent, cap as usize),
+                    Ok(cap as usize)
+                );
+                assert_eq!(
+                    credit_test_write(&mut s, waiting, 65536),
+                    Err(WriteError::Blocked)
+                );
+                if canceled {
+                    assert_eq!(
+                        credit_test_write(&mut s, also_waiting, 65536),
+                        Err(WriteError::Blocked)
+                    );
+                }
+                assert_eq!(
+                    credit_test_write(&mut s, incumbent, 65536),
+                    Err(WriteError::Blocked)
+                );
+                if peer_limited {
+                    s.received_max_data((cap + 1024).try_into().unwrap());
+                } else {
+                    s.received_ack_of(frame::StreamMeta {
+                        id: incumbent,
+                        offsets: 0..1024,
+                        fin: false,
+                    });
+                }
+                assert!(s.grant_waiting_writer());
+                assert_eq!(s.poll(), Some(StreamEvent::Writable { id: waiting }));
+                assert_eq!(s.poll(), None);
+                assert_eq!(
+                    credit_test_write(&mut s, incumbent, 65536),
+                    Err(WriteError::Blocked)
+                );
+                if canceled {
+                    s.expire_write_grant();
+                    assert!(!s.grant_waiting_writer());
+                    assert_eq!(s.poll(), Some(StreamEvent::Writable { id: also_waiting }));
+                    assert_eq!(s.poll(), Some(StreamEvent::Writable { id: incumbent }));
+                    assert_eq!(credit_test_write(&mut s, incumbent, 65536), Ok(1024));
+                } else {
+                    assert_eq!(credit_test_write(&mut s, waiting, 65536), Ok(1024));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn buffered_writer_leaves_the_next_grant_for_a_stream_with_no_data_to_send() {
+        let mut s = make(Side::Server);
+        s.set_send_window(256 * 1024);
+        s.set_params(&TransportParameters {
+            initial_max_data: VarInt::MAX,
+            initial_max_stream_data_uni: VarInt::MAX,
+            initial_max_streams_uni: 3u32.into(),
+            ..TransportParameters::default()
+        });
+        let buffered = credit_test_stream(&mut s);
+        let incumbent = credit_test_stream(&mut s);
+        let empty = credit_test_stream(&mut s);
+        let cap = s.bulk_write_limit() as usize;
+        assert_eq!(credit_test_write(&mut s, buffered, 65536), Ok(65536));
+        assert_eq!(credit_test_write(&mut s, incumbent, cap), Ok(cap - 65536));
+        assert_eq!(
+            credit_test_write(&mut s, buffered, 65536),
+            Err(WriteError::Blocked)
+        );
+        assert_eq!(
+            credit_test_write(&mut s, empty, 65536),
+            Err(WriteError::Blocked)
+        );
+        s.set_send_window(257 * 1024);
+        assert!(s.grant_waiting_writer());
+        assert_eq!(s.poll(), Some(StreamEvent::Writable { id: empty }));
+        assert!(credit_test_write(&mut s, empty, 65536).unwrap() > 0);
+        s.set_send_window(258 * 1024);
+        assert!(!s.grant_waiting_writer());
+        assert_eq!(s.poll(), Some(StreamEvent::Writable { id: buffered }));
+        assert!(credit_test_write(&mut s, buffered, 65536).unwrap() > 0);
+        assert_eq!(
+            credit_test_write(&mut s, buffered, 65536),
+            Err(WriteError::Blocked)
+        );
+        while s.send[&buffered].as_ref().unwrap().pending.queued_unsent() >= 16 * 1024 {
+            assert!(
+                !s.write_stream_frames(&mut Vec::new(), 1200, true)
+                    .is_empty()
+            );
+        }
+        s.set_send_window(259 * 1024);
+        assert!(s.grant_waiting_writer());
+        assert_eq!(s.poll(), Some(StreamEvent::Writable { id: buffered }));
+    }
+
+    #[test]
+    fn ack_reclassifies_a_waiter_and_reordered_acks_release_promoted_credit() {
+        let mut state = make(Side::Server);
+        state.set_params(&TransportParameters {
+            initial_max_data: VarInt::MAX,
+            initial_max_stream_data_uni: VarInt::MAX,
+            initial_max_streams_uni: 2u32.into(),
+            ..TransportParameters::default()
+        });
+        let bulk = credit_test_stream(&mut state);
+        let short = credit_test_stream(&mut state);
+        let cap = state.bulk_write_limit() as usize;
+        assert_eq!(credit_test_write(&mut state, bulk, cap * 2), Ok(cap));
+        assert_eq!(credit_test_write(&mut state, short, 16384), Ok(16384));
+        assert_eq!(
+            credit_test_write(&mut state, short, 24576),
+            Err(WriteError::Blocked)
+        );
+        assert_eq!(state.poll(), None);
+        state.received_ack_of(frame::StreamMeta {
+            id: short,
+            offsets: 0..16384,
+            fin: false,
+        });
+        assert_eq!(state.poll(), Some(StreamEvent::Writable { id: short }));
+        assert_eq!(credit_test_write(&mut state, short, 24576), Ok(24576));
+
+        state.received_ack_of(frame::StreamMeta {
+            id: bulk,
+            offsets: 0..32768,
+            fin: false,
+        });
+        let mut pending = Retransmits::default();
+        let mut stream = SendStream {
+            state: &mut state,
+            id: short,
+            conn_state: &ConnState::Established,
+            pending: &mut pending,
+        };
+        let mut chunks = [
+            bytes::Bytes::new(),
+            bytes::Bytes::from(vec![1; 4000]),
+            bytes::Bytes::from(vec![2; 12000]),
+        ];
+        assert_eq!(stream.write_chunks(&mut chunks).unwrap().bytes, 8192);
+        assert_eq!(stream.state.startup_unacked, 0);
+        stream.state.received_ack_of(frame::StreamMeta {
+            id: short,
+            offsets: 40960..49152,
+            fin: false,
+        });
+        stream.reset(0u32.into()).unwrap();
+        assert_eq!(state.unacked_data, cap as u64 - 32768);
+        assert_eq!(state.startup_unacked, 0);
+    }
+
+    #[test]
+    fn established_heartbeat_progresses_even_when_bulk_reclaims_every_ack() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_data: VarInt::MAX,
+            initial_max_stream_data_uni: VarInt::MAX,
+            initial_max_streams_uni: 2u32.into(),
+            ..TransportParameters::default()
+        });
+        let state = ConnState::Established;
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &state,
+        };
+        let heartbeat = streams.open(Dir::Uni).unwrap();
+        let bulk = streams.open(Dir::Uni).unwrap();
+        let mut pending = Retransmits::default();
+        let mut write = |server: &mut StreamsState, id, size| {
+            SendStream {
+                id,
+                state: server,
+                conn_state: &state,
+                pending: &mut pending,
+            }
+            .write(&vec![0; size])
+        };
+        for id in [heartbeat, bulk] {
+            assert_eq!(
+                write(&mut server, id, STARTUP_BYTES as usize),
+                Ok(STARTUP_BYTES as usize)
+            );
+            server.received_ack_of(frame::StreamMeta {
+                id,
+                offsets: 0..STARTUP_BYTES,
+                fin: false,
+            });
+        }
+        let limit = server.bulk_write_limit() as usize;
+        assert_eq!(write(&mut server, bulk, limit), Ok(limit));
+        // Limit peer credit to exactly one more byte per ACK.
+        server.max_data = server.data_sent;
+        assert_eq!(write(&mut server, heartbeat, 1), Err(WriteError::Blocked));
+        assert_eq!(write(&mut server, bulk, 1), Err(WriteError::Blocked));
+        for n in 0..2 {
+            server.received_ack_of(frame::StreamMeta {
+                id: bulk,
+                offsets: STARTUP_BYTES + n..STARTUP_BYTES + n + 1,
+                fin: false,
+            });
+            server.received_max_data((server.data_sent + 2).try_into().unwrap());
+            assert_eq!(server.poll(), Some(StreamEvent::Writable { id: heartbeat }));
+            assert_eq!(server.poll(), Some(StreamEvent::Writable { id: bulk }));
+            assert_eq!(write(&mut server, bulk, 2), Ok(1));
+            assert_eq!(write(&mut server, heartbeat, 1), Ok(1));
+            assert_eq!(write(&mut server, heartbeat, 1), Err(WriteError::Blocked));
+            assert_eq!(write(&mut server, bulk, 1), Err(WriteError::Blocked));
+        }
+    }
+
+    #[test]
+    fn new_requests_leave_space_for_an_established_bulk_stream_and_reset_removes_waiter() {
+        let mut server = make(Side::Server);
+        server.set_send_window(64 * 1024);
+        server.set_params(&TransportParameters {
+            initial_max_data: VarInt::MAX,
+            initial_max_stream_data_uni: VarInt::MAX,
+            initial_max_streams_uni: 4u32.into(),
+            ..TransportParameters::default()
+        });
+        let state = ConnState::Established;
+        let mut pending = Retransmits::default();
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &state,
+        };
+        let bulk = streams.open(Dir::Uni).unwrap();
+        let mut write = |server: &mut StreamsState, id, len| {
+            SendStream {
+                id,
+                state: server,
+                conn_state: &state,
+                pending: &mut pending,
+            }
+            .write(&vec![0; len])
+        };
+        assert_eq!(write(&mut server, bulk, 32768), Ok(32768));
+        server.received_ack_of(frame::StreamMeta {
+            id: bulk,
+            offsets: 0..32768,
+            fin: false,
+        });
+        for bytes in [32768, 30720] {
+            let id = Streams {
+                state: &mut server,
+                conn_state: &state,
+            }
+            .open(Dir::Uni)
+            .unwrap();
+            assert_eq!(write(&mut server, id, 32768), Ok(bytes));
+        }
+        let next = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .open(Dir::Uni)
+        .unwrap();
+        assert_eq!(write(&mut server, next, 1), Err(WriteError::Blocked));
+        assert_eq!(write(&mut server, bulk, 65536), Ok(2048));
+        let mut stream = SendStream {
+            id: next,
+            state: &mut server,
+            conn_state: &state,
+            pending: &mut pending,
+        };
+        stream.reset(0u32.into()).unwrap();
+        server.reset_acked(next);
+        assert!(server.connection_blocked.startup.is_empty());
+    }
+
+    #[test]
+    fn oldest_eligible_writer_wins_across_classes() {
+        let mut queues = BlockedStreams::default();
+        let a = StreamId::new(Side::Client, Dir::Uni, 0);
+        let b = StreamId::new(Side::Client, Dir::Uni, 1);
+        queues.bulk.insert(1, a);
+        queues.startup.insert(2, b);
+        assert_eq!(queues.pop(true, 1), Some(a));
+        assert_eq!(queues.pop(true, 1), Some(b));
     }
 
     #[test]
@@ -2053,15 +3416,15 @@ mod tests {
             conn_state: &conn_state,
         };
 
-        let initial_send_len = initial_send_window as usize;
+        let initial_send_len = stream.state.bulk_write_limit() as usize;
 
         let data = vec![0xFFu8; initial_send_len];
 
-        // Assert that the full send window is accepted
+        // Fill the original bulk allowance.
         assert_eq!(stream.write(&data), Ok(initial_send_len));
         assert_eq!(stream.write(&data), Err(WriteError::Blocked));
 
-        assert_eq!(stream.state.write_limit(), 0);
+        assert_eq!(stream.state.bulk_write_limit(), 0);
         assert_eq!(stream.state.poll(), None);
 
         // Shrink our send window, assert that it's still not writable
@@ -2075,7 +3438,7 @@ mod tests {
         // Ack some data, assert that writes are still not accepted due to outstanding sends
         stream.state.received_ack_of(frame::StreamMeta {
             id: stream_id,
-            offsets: 0..smaller_send_window,
+            offsets: 0..(initial_send_len / 2) as u64,
             fin: false,
         });
 
@@ -2084,7 +3447,7 @@ mod tests {
         // Ack the rest of the data
         stream.state.received_ack_of(frame::StreamMeta {
             id: stream_id,
-            offsets: smaller_send_window..initial_send_window,
+            offsets: (initial_send_len / 2) as u64..initial_send_len as u64,
             fin: false,
         });
 
@@ -2095,8 +3458,9 @@ mod tests {
         );
         assert_eq!(stream.state.write_limit(), smaller_send_window);
 
-        // Assert that only `smaller_send_window` bytes are accepted
-        assert_eq!(stream.write(&data), Ok(smaller_send_window as usize));
+        // The bulk writer can fill its portion of the smaller window.
+        let available = stream.state.bulk_write_limit() as usize;
+        assert_eq!(stream.write(&data), Ok(available));
         assert_eq!(stream.write(&data), Err(WriteError::Blocked));
     }
 }

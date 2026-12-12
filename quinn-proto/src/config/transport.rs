@@ -133,6 +133,10 @@ impl TransportConfig {
     /// flow control credit. Endpoints that wish to handle large numbers of connections robustly
     /// should take care to set this low enough to guarantee memory exhaustion does not occur if
     /// every connection uses the entire window.
+    /// Short writes with up to 32 KiB outstanding share the window with bulk
+    /// transfers. Each class leaves 1/32 (at most 256 KiB) for the other.
+    /// A bulk stream becomes eligible for short writes again once fully acknowledged.
+    /// All writes remain subject to the peer's flow control.
     pub fn send_window(&mut self, value: u64) -> &mut Self {
         self.send_window = value;
         self

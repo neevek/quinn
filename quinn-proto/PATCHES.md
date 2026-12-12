@@ -100,3 +100,167 @@ the first sample; the drain phase ends after one min RTT with in flight above th
 five pacer tests for rate pacing (late wake-ups keep the rate; a stale deadline credits
 bounded lateness). Run them with
 `cargo test -p quinn-proto --lib`.
+
+### What the BBR changes are worth on their own (A/B, 2026-12-10)
+
+The figures above were measured before omnip enlarged its flow-control windows and before
+the fair queue below. Once both were in, stock 0.11.13 BBR and pacing came much closer.
+Two builds of omnip b3ea158 were compared on jmstudio ↔ sj (~165 ms RTT, uplink policed at
+~55 Mbit/s; raw TCP managed 0.1–11 Mbit/s down that night): A with this whole patch set,
+B with stock BBR, `congestion.rs`, `pacing.rs` and `connection/{mod,paths}.rs` restored
+from the tag, keeping only the fair queue. Average
+Mbit/s over 20 s after a 5 s warm-up, two rounds each, A and B alternated:
+
+| | 1 flow | 8 flows | 64 flows |
+|---|---|---|---|
+| download (sj's BBR), A | 198, 168 | 215, 221 | 216, 214 |
+| download (sj's BBR), B | 182, 146 | 205, 183 | 211, 187 |
+| upload (Mac's BBR), A | 54, 54 | 50, 57 | 54, 56 |
+| upload (Mac's BBR), B | 52, 52 | 53, 52 | 62, 60 |
+
+Downloads were 3–21% faster with the patches, in every cell; uploads sat at the policer
+either way, with B slightly ahead at 64 flows. RTT under load was the same, except one
+stock run at 183 ms against 170. The bench counts delivered bytes only, so it does not show
+whether stock BBR still overshoots the policer and wastes uplink. Two rounds leave about 15%
+noise. So the BBR changes are worth keeping but not essential: if an upgrade makes porting
+them costly, dropping them costs about a tenth of download throughput here, not a collapse.
+The fair queue and omnip's windows are what must survive. Untested: which of the
+BBR changes carry the gain; A/B them one at a time before porting them all.
+
+Rerun after change 2's late-wake credit and change 7, same bench and path, omnip b348016
+built three ways: A-new with this patch set, A-old with it before those two fixes, B as
+above. Steady Mbit/s over 20 s after a 5 s warm-up, two rounds, the order reversed in
+the second (raw TCP managed 0.5 / 4 / 98 Mbit/s down and 35-55 up that evening):
+
+| | 1 flow | 8 flows | 64 flows |
+|---|---|---|---|
+| download, A-new | 192, 238 | 220, 217 | 212, 238 |
+| download, A-old | 243, 249 | 215, 214 | 199, 212 |
+| download, B | 194, 214 | 205, 217 | 191, 233 |
+| upload, A-new | 54, 54 | 57, 54 | 58, 54 |
+| upload, A-old | 55, 53 | 54, 56 | 50, 54 |
+| upload, B | 55, 54 | 55, 52 | 55, 54 |
+
+The 1-flow download gap looked like a cost of the fixes, so it got seven more
+alternated rounds: over nine pairs A-old won six and A-new three, means 245 against 231
+with each spanning about 60 (A-old 200-263, A-new 181-262). Builds with only one of the
+two fixes ran level with or above A-old in two of three rounds. The fixes cost nothing
+measurable here; uploads stay at the policer.
+
+## Blocked writers keep their place
+
+`src/connection/streams/{state,mod,send}.rs`. Streams whose write failed on
+connection-level flow control or the send window waited in a stack, and the driver wakes
+every waiter when credit frees, so whichever task runs first takes it. A bulk writer that
+re-blocks on every write stayed on top, and a stream blocked beneath it could wait
+indefinitely: on jmstudio ↔ sj a single download starved rstun's heartbeat reply past its
+20 s timeout, closing the connection mid-transfer, and with many flows some stalled for
+over 5 s. A plain FIFO is not enough: the winner re-blocks before the losers fail and is
+requeued ahead of them. The queue is now keyed by when each stream began waiting, and a
+stream keeps that position until it writes. Still a stack in 0.11.19. Tests:
+`freed_credit_wakes_the_longest_blocked_stream_first`,
+`a_stream_reset_while_queued_does_not_take_its_turn`.
+
+### Send credit for short writes
+
+Waking writers in order still lets a busy task take freshly acknowledged credit
+before a new task runs. On a simulated 25 Mbps path with 160 ms RTT and 3% loss,
+the first 16 KiB response write waited up to 1.02 s during four bulk downloads.
+The local send window now keeps 1/32 of its bytes, capped at 256 KiB per
+connection, available to writes whose requested length plus the stream's
+outstanding data fits within 32 KiB. A larger write moves the entire flight
+to the bulk class. A fully acknowledged heartbeat can use short credit again.
+Each class leaves the same minimum share for the other. The driver wakes the
+oldest eligible writer. ACK, reset and rejected 0-RTT release local credit.
+The peer's connection and stream flow-control limits apply to every write.
+
+The regression test
+`new_streams_share_reserved_credit_while_a_bulk_writer_is_blocked` fills the
+bulk and reserved portions of the window, then acknowledges eight bytes and
+checks which stream can use them.
+
+### Concurrent bulk writers and short responses
+
+The optional `interactive-streams` feature on `quinn` enables two changes.
+The async driver reserves up to 16 KiB before waking competing writers.
+When a bulk writer qualifies, an older eligible short writer gets the first
+turn. Both classes can use only the surplus while another stream holds the
+grant. This preserves progress even when the peer adds one byte at a time.
+The reservation charges shared credit for new bytes and bulk credit for
+any short flight being promoted. Promotions that no longer fit keep their
+place until enough credit returns. An unused grant expires after 2 ms
+and all eligible waiters can run, even if the UDP socket remains unwritable.
+
+Writers with at least 16 KiB already queued for transmission keep their
+ordinary wake order for bulk writes. The oldest eligible writer below that level can claim
+the grant, which keeps a writer with an empty buffer from missing repeated
+opportunities to put data on the wire.
+
+With fair queuing enabled, streams of the same application priority share
+transmission opportunities in two groups. When both have data pending, up
+to three STREAM frames from the first 32 KiB of a stream may precede one
+frame from established data. A lost range below that offset can rejoin the
+prefix group. Explicit priority and the write ordering configured by
+`send_fairness(false)` take precedence.
+
+## Upgrading: what 0.11.19 taught us (tried and rejected, 2026-12-10)
+
+These patches were ported to quinn 0.11.12 / quinn-proto 0.11.19 / quinn-udp 0.5.16 on
+branch `omnip/quinn-0.11.19` of the quinn fork (`~/dev/github/quinn-0.11.19`): d74850ad is
+this patch set, cherry-picked from a commit on tag `quinn-proto-0.11.13`; aa2d6ea9,
+f02456dd and 3b58bddb add the assembler fix below. The upgrade alone broke no test in
+quinn, rstun or omnip, but it lost throughput on jmstudio ↔ sj, so omnip stays on 0.11.13.
+
+Porting: crates.io sources match the fork's `quinn-proto-<version>` tags, so cherry-pick
+this branch's commits onto the new tag for a real 3-way merge.
+0.11.19 conflicted only in `bbr/mod.rs` (upstream switched the RNG to `Pcg32`) and
+`streams/{mod,send}.rs` (upstream's `data_blocked_limit` sits beside our fair queue; keep
+both). Upstream's `paths::tests::reset_refreshes_pacer_budget` needs `None` for our `rate`
+argument to `Pacer::delay`.
+
+Two upstream changes hurt a lossy, long-RTT path, and any later upgrade must handle both:
+
+1. **Send window counts retained bytes** (abca0089, "budget send windows against retained
+   storage"). Acknowledged data still held behind a loss hole now counts against
+   `send_window`. At ~10% loss our 8M window let sj keep far less in flight: downloads fell
+   from ~200 to 53–113 Mbit/s. Not a leak but honest accounting: 0.11.13 at "8M" really
+   held 53–70 MB on sj, the same as 0.11.19 at 32M (50–58 MB). Raise the desktop/server
+   send window by about 4× to compare at equal memory; mobile can stay at 8M, since phone
+   uploads are policed at ~55 Mbit/s.
+2. **"Too many gaps in assembler"** (7c1970f1, 499dba84, b8261699). A stream holding more
+   than 1024 disjoint spans after compaction closes the whole connection. Loss holes from
+   honest traffic exceed that: with a 32M send window every download died within 2 s.
+   Past 2048 spans it also compacted on every frame, though holes cannot be compacted away.
+   Upstream main still has the cap. The fork's fix (aa2d6ea9 and 3b58bddb, independently
+   reviewed) rejects past 1024 spans only when they average under 512 bytes, and scales
+   the compaction trigger with the buffered data; upstream's gap-flood tests still reject.
+   Worth proposing upstream.
+
+Even with both handled, 0.11.19 trailed at 8 and 64 flows (Mbit/s, sj downloads, two
+rounds each, A/B alternated on the same path):
+
+| | 1 flow | 8 flows | 64 flows |
+|---|---|---|---|
+| desktop, 0.11.13 at 8M | 180–192 | 202–208 | 198–214 |
+| desktop, 0.11.19 at 32M | 196–197 | 125–173 | 174–195 |
+| desktop, 0.11.19 at 48M | 173–174 | 151–166 | 164 |
+| iOS simulator, 0.11.13 at 8M | 117–125 | 206–212 | 191–211 |
+| iOS simulator, 0.11.19 at 32M | 101–126 | 168–171 | 144–156 |
+
+The remaining loss is undiagnosed. Suspects, untested: abca0089 counting a whole retained
+write (rstun writes 32–64K chunks) until every byte of it is acknowledged; 3c0adcc0 and
+948cb98f (send-buffer release on reset/stop); the DATA_BLOCKED and STREAM_DATA_BLOCKED
+frames now sent while blocked (a5015e25, ad448342); 73e168d9 (pacer reset with the path).
+Bisecting those commits with the bench below is the next step.
+
+Checks for an upgrade attempt, all of which ran clean on 0.11.19:
+- quinn: upstream's macOS CI steps (build, tests, `--ignored stress`, quinn-udp with
+  `fast-apple-datapath`, benches, clippy, fmt; `--all-features` needs cmake for
+  `aws-lc-fips-sys`, so check every feature but fips). quinn-udp 0.5.16's
+  `recv_single_skips_truncated_datagrams` fails on this macOS on the pristine tag too.
+- omnip with only the lockfile bumped, then with the patches: everything in
+  `.github/workflows/ci.yml` that runs on macOS, plus `cargo check --target
+  aarch64-apple-ios --lib` with and without `--features ios-tun`; rstun's tests.
+- The proxy-bench A/B on sj, desktop and iOS simulator, 1/8/64 flows, both directions,
+  alternating old and new builds, with sj's send window swept through `s:` config flags.
+  Keep bench binaries outside cargo target dirs, which the build cache's cleanup deletes.

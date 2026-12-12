@@ -184,6 +184,15 @@ impl SendBuffer {
         self.unsent != self.offset || !self.retransmits.is_empty()
     }
 
+    pub(super) fn next_is_prefix(&self) -> bool {
+        const PREFIX_BYTES: u64 = 32 * 1024;
+        self.retransmits.min().unwrap_or(self.unsent) < PREFIX_BYTES
+    }
+
+    pub(super) fn queued_unsent(&self) -> u64 {
+        self.offset - self.unsent
+    }
+
     /// Compute the amount of data that hasn't been acknowledged
     pub(super) fn unacked(&self) -> u64 {
         self.unacked_len as u64 - self.acks.iter().map(|x| x.end - x.start).sum::<u64>()

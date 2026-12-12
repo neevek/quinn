@@ -13,6 +13,7 @@ rust-version.workspace = true
 
 
 [features]
+interactive-streams = ["proto/interactive-streams"]
 # NOTE: Please keep this in sync with the feature list in `.github/workflows/codecov.yml`, see
 # comment in that file for more information.
 default = ["log", "platform-verifier", "runtime-tokio", "rustls-ring", "bloom"]
@@ -77,7 +78,7 @@ rand = { workspace = true }
 rcgen = { workspace = true }
 rustls-pemfile = { workspace = true }
 clap = { workspace = true }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "macros"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "macros", "test-util"] }
 tracing-subscriber = { workspace = true }
 tracing-futures = { workspace = true }
 url = { workspace = true }

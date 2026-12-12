@@ -240,7 +240,10 @@ impl<'a> SendStream<'a> {
             return Err(WriteError::Blocked);
         }
 
-        let limit = self.state.write_limit();
+        let limits = self.state.writer_limits(self.id);
+        // A retry may use a different buffer or find a smaller send window.
+        // Requeue it normally if it cannot use its grant.
+        self.state.clear_write_grant(self.id);
 
         let max_send_data = self.state.max_send_data(self.id);
 
@@ -251,25 +254,54 @@ impl<'a> SendStream<'a> {
             .map(get_or_insert_send(max_send_data))
             .ok_or(WriteError::ClosedStream)?;
 
+        let requested = source.len_up_to(state::STARTUP_BYTES as usize + 1) as u64;
+        if stream.requested != requested {
+            self.state.connection_blocked.unqueue(stream);
+            stream.requested = requested;
+        }
+        let limit = limits.for_stream(stream);
+        if !stream.is_writable() {
+            return Err(WriteError::ClosedStream);
+        }
+        if let Some(code) = stream.stop_reason {
+            return Err(WriteError::Stopped(code));
+        }
         if limit == 0 {
             trace!(
                 stream = %self.id, max_data = self.state.max_data, data_sent = self.state.data_sent,
                 "write blocked by connection-level flow control or send window"
             );
-            if !stream.connection_blocked {
-                stream.connection_blocked = true;
-                self.state.connection_blocked.push(self.id);
-            }
+            state::queue_connection_blocked(
+                &mut self.state.connection_blocked,
+                &mut self.state.next_blocked_seq,
+                stream,
+                self.id,
+            );
             return Err(WriteError::Blocked);
         }
 
         let was_pending = stream.is_pending();
         let written = stream.write(source, limit)?;
+        if written.bytes > 0 {
+            // A caller may retry before receiving its Writable event.
+            self.state.connection_blocked.remove(stream);
+            if !stream.bulk_flight && stream.wants_bulk() {
+                self.state.startup_unacked -= stream.unacked;
+                stream.bulk_flight = true;
+            }
+            stream.unacked += written.bytes as u64;
+            if !stream.bulk_flight {
+                self.state.startup_unacked += written.bytes as u64;
+            }
+            if cfg!(feature = "interactive-streams") {
+                stream.requested = 0;
+            }
+        }
         self.state.data_sent += written.bytes as u64;
         self.state.unacked_data += written.bytes as u64;
         trace!(stream = %self.id, "wrote {} bytes", written.bytes);
         if !was_pending {
-            self.state.pending.push_pending(self.id, stream.priority);
+            self.state.pending.push_pending(self.id, stream);
         }
         Ok(written)
     }
@@ -299,10 +331,12 @@ impl<'a> SendStream<'a> {
 
         let was_pending = stream.is_pending();
         stream.finish()?;
+        self.state.connection_blocked.remove(stream);
         if !was_pending {
-            self.state.pending.push_pending(self.id, stream.priority);
+            self.state.pending.push_pending(self.id, stream);
         }
 
+        self.state.clear_write_grant(self.id);
         Ok(())
     }
 
@@ -327,9 +361,15 @@ impl<'a> SendStream<'a> {
         // Restore the portion of the send window consumed by the data that we aren't about to
         // send. We leave flow control alone because the peer's responsible for issuing additional
         // credit based on the final offset communicated in the RESET_STREAM frame we send.
-        self.state.unacked_data -= stream.pending.unacked();
+        debug_assert_eq!(stream.unacked, stream.pending.unacked());
+        self.state.unacked_data -= stream.unacked;
+        if !stream.bulk_flight {
+            self.state.startup_unacked -= stream.unacked;
+        }
+        self.state.connection_blocked.remove(stream);
         stream.reset();
         self.pending.reset_stream.push((self.id, error_code));
+        self.state.clear_write_grant(self.id);
 
         // Don't reopen an already-closed stream we haven't forgotten yet
         Ok(())
@@ -370,6 +410,8 @@ impl<'a> SendStream<'a> {
 /// A queue of streams with pending outgoing data, sorted by priority
 struct PendingStreamsQueue {
     streams: BinaryHeap<PendingStream>,
+    prefixes: BinaryHeap<PendingStream>,
+    prefix_frames: u8,
     /// The next stream to write out. This is `Some` when `TransportConfig::send_fairness(false)` and writing a stream is
     /// interrupted while the stream still has some pending data. See `reinsert_pending()`.
     next: Option<PendingStream>,
@@ -382,6 +424,8 @@ impl PendingStreamsQueue {
     fn new() -> Self {
         Self {
             streams: BinaryHeap::new(),
+            prefixes: BinaryHeap::new(),
+            prefix_frames: 0,
             next: None,
             recency: u64::MAX,
         }
@@ -399,7 +443,7 @@ impl PendingStreamsQueue {
     }
 
     /// Push a pending stream ID with the given priority, queued after any already-queued streams for the priority
-    fn push_pending(&mut self, id: StreamId, priority: i32) {
+    fn push_pending(&mut self, id: StreamId, stream: &Send) {
         // Note that in the case where fairness is disabled, if we have a reinserted stream we don't
         // bump it even if priority > next.priority. In order to minimize fragmentation we
         // always try to complete a stream once part of it has been written.
@@ -409,29 +453,71 @@ impl PendingStreamsQueue {
         // This is enough to implement round-robin scheduling for streams that are still pending even after being handled,
         // as in that case they are removed from the `BinaryHeap`, handled, and then immediately reinserted.
         self.recency -= 1;
-        self.streams.push(PendingStream {
-            priority,
+        let queue = if cfg!(feature = "interactive-streams") && stream.pending.next_is_prefix() {
+            &mut self.prefixes
+        } else {
+            &mut self.streams
+        };
+        queue.push(PendingStream {
+            priority: stream.priority,
             recency: self.recency,
             id,
         });
     }
 
-    fn pop(&mut self) -> Option<PendingStream> {
-        self.next.take().or_else(|| self.streams.pop())
+    fn pop(&mut self, fair: bool) -> Option<(PendingStream, bool)> {
+        if let Some(next) = self.next.take() {
+            return Some((next, false));
+        }
+        let prefix = match (self.prefixes.peek(), self.streams.peek()) {
+            (Some(a), Some(b)) if !fair => a > b,
+            (Some(a), Some(b)) if a.priority != b.priority => a.priority > b.priority,
+            (Some(_), Some(_)) => self.prefix_frames < 3,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if prefix {
+            self.prefixes.pop()
+        } else {
+            self.streams.pop()
+        }
+        .map(|entry| (entry, prefix))
+    }
+
+    // An early range was declared lost after the stream had already queued its
+    // tail. Move the existing entry, retaining its priority and FIFO position.
+    fn promote_prefix(&mut self, id: StreamId) {
+        let mut lost = None;
+        self.streams.retain(|entry| {
+            if entry.id == id {
+                lost = Some(entry.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(entry) = lost {
+            self.prefixes.push(entry);
+        }
     }
 
     fn clear(&mut self) {
         self.next = None;
         self.streams.clear();
+        self.prefixes.clear();
+        self.prefix_frames = 0;
     }
 
     fn iter(&self) -> impl Iterator<Item = &PendingStream> {
-        self.next.iter().chain(self.streams.iter())
+        self.next
+            .iter()
+            .chain(self.streams.iter())
+            .chain(self.prefixes.iter())
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.streams.len() + self.next.is_some() as usize
+        self.streams.len() + self.prefixes.len() + self.next.is_some() as usize
     }
 }
 

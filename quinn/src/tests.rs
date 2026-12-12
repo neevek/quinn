@@ -305,6 +305,115 @@ impl EndpointFactory {
     }
 }
 
+#[cfg(feature = "interactive-streams")]
+#[tokio::test]
+async fn bulk_progresses_when_another_writer_polls_first() {
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+    for size in [65536, 1024] {
+        let factory = EndpointFactory::new();
+        let client = factory.endpoint();
+        let mut config = TransportConfig::default();
+        config.receive_window(1024u32.into());
+        let server = factory.endpoint_with_config(config);
+        let (conn, peer) = tokio::try_join!(
+            client
+                .connect(server.local_addr().unwrap(), "localhost")
+                .unwrap(),
+            async { server.accept().await.unwrap().await }
+        )
+        .unwrap();
+        let mut incumbent = conn.open_uni().await.unwrap();
+        let mut bulk = conn.open_uni().await.unwrap();
+        let buf = vec![1u8; 65536];
+        assert_eq!(incumbent.write(&buf[..size]).await.unwrap(), 1024);
+        let mut waiting = Box::pin(bulk.write(&buf));
+        let mut reader = peer.accept_uni().await.unwrap();
+        let mut block = vec![0; 1024];
+        let mut progress = 0;
+        for _ in 0..128 {
+            let ready = poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx))).await;
+            assert!(ready.is_pending());
+            reader.read_exact(&mut block).await.unwrap();
+            assert!(block.iter().all(|b| *b == 1));
+            tokio::select! {
+                biased;
+                n=incumbent.write(&buf[..size]) => assert_eq!(n.unwrap(),1024),
+                n=&mut waiting => { progress=n.unwrap(); break; }
+                _=tokio::time::sleep(Duration::from_secs(2))=>panic!("timed out"),
+            }
+        }
+        assert!(
+            progress > 0,
+            "no progress with competing request size {size}"
+        );
+    }
+}
+
+#[cfg(feature = "interactive-streams")]
+#[tokio::test]
+async fn bulk_progresses_during_bursts_with_mobile_receive_windows() {
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+    let factory = EndpointFactory::new();
+    let client = factory.endpoint();
+    let mut config = TransportConfig::default();
+    config.receive_window((2u32 << 20).into());
+    config.stream_receive_window((512u32 << 10).into());
+    config.max_concurrent_uni_streams(512u32.into());
+    let server = factory.endpoint_with_config(config);
+    let (conn, peer) = tokio::try_join!(
+        client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { server.accept().await.unwrap().await }
+    )
+    .unwrap();
+    let buf = vec![5; 512 << 10];
+    for _ in 0..4 {
+        let mut filler = conn.open_uni().await.unwrap();
+        filler.write_all(&buf).await.unwrap();
+        filler.finish().unwrap();
+    }
+    let mut bulk = conn.open_uni().await.unwrap();
+    let mut waiting = Box::pin(bulk.write(&buf[..65536]));
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        readers.push(peer.accept_uni().await.unwrap());
+    }
+    let mut block = vec![0; 256 << 10];
+    let mut short = Vec::new();
+    for _ in 0..128 {
+        short.push(conn.open_uni().await.unwrap());
+    }
+    for (round, group) in short.chunks_mut(16).enumerate() {
+        let ready = poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx))).await;
+        if let Poll::Ready(n) = ready {
+            assert!(n.unwrap() > 0);
+            return;
+        }
+        readers[round / 2].read_exact(&mut block).await.unwrap();
+        assert!(block.iter().all(|b| *b == 5));
+        for sender in group {
+            tokio::select! {
+                biased;
+                n=sender.write(&buf[..16384])=>{assert!(n.unwrap()>0);}
+                n=&mut waiting=>{assert!(n.unwrap()>0);return;}
+                _=tokio::time::sleep(Duration::from_secs(2))=>panic!("timeout"),
+            }
+        }
+    }
+    let ready = poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx))).await;
+    assert!(
+        matches!(ready, Poll::Ready(Ok(n)) if n>0),
+        "bulk still blocked after 8 x 256KiB peer reads"
+    );
+}
+
 #[tokio::test]
 async fn zero_rtt() {
     let _guard = subscribe();
@@ -944,4 +1053,110 @@ async fn stream_stopped_2() {
     // make sure the stopped future still resolves
     let res = stopped.await;
     assert_eq!(res, Ok(Ok(None)));
+}
+
+#[cfg(feature = "interactive-streams")]
+#[tokio::test]
+async fn a_blocked_udp_socket_still_grants_and_expires_stream_credit() {
+    use std::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Poll, Wake, Waker},
+    };
+    use tokio::sync::Notify;
+    #[derive(Debug)]
+    struct BlockedSocket(SocketAddr, Arc<Notify>);
+    #[derive(Debug)]
+    struct BlockedPoller(Arc<Notify>);
+    impl crate::UdpPoller for BlockedPoller {
+        fn poll_writable(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.0.notify_one();
+            Poll::Pending
+        }
+    }
+    impl crate::AsyncUdpSocket for BlockedSocket {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn crate::UdpPoller>> {
+            Box::pin(BlockedPoller(self.1.clone()))
+        }
+        fn try_send(&self, _: &udp::Transmit<'_>) -> io::Result<()> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+        fn poll_recv(
+            &self,
+            _: &mut Context<'_>,
+            _: &mut [io::IoSliceMut<'_>],
+            _: &mut [udp::RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(self.0)
+        }
+    }
+    struct WakeSignal(Notify);
+    impl Wake for WakeSignal {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+    let factory = EndpointFactory::new();
+    let client = factory.endpoint();
+    let server = factory.endpoint();
+    let (conn, _peer) = tokio::try_join!(
+        client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { server.accept().await.unwrap().await }
+    )
+    .unwrap();
+    let blocked = Arc::new(Notify::new());
+    client
+        .rebind_abstract(Arc::new(BlockedSocket(
+            client.local_addr().unwrap(),
+            blocked.clone(),
+        )))
+        .unwrap();
+    conn.set_send_window(128 * 1024);
+    let mut a = conn.open_uni().await.unwrap();
+    let mut b = conn.open_uni().await.unwrap();
+    let buf = vec![0; 256 * 1024];
+    assert_eq!(a.write(&buf).await.unwrap(), 124 * 1024);
+    tokio::time::timeout(Duration::from_secs(1), blocked.notified())
+        .await
+        .unwrap();
+    tokio::time::pause();
+    let waiting = Arc::new(WakeSignal(Notify::new()));
+    let incumbent = Arc::new(WakeSignal(Notify::new()));
+    let waiting_waker = Waker::from(waiting.clone());
+    let incumbent_waker = Waker::from(incumbent.clone());
+    assert!(
+        Box::pin(b.write(&buf))
+            .as_mut()
+            .poll(&mut Context::from_waker(&waiting_waker))
+            .is_pending()
+    );
+    let mut retry = Box::pin(a.write(&buf));
+    assert!(
+        retry
+            .as_mut()
+            .poll(&mut Context::from_waker(&incumbent_waker))
+            .is_pending()
+    );
+    conn.set_send_window(129 * 1024);
+    tokio::time::timeout(Duration::from_millis(50), waiting.0.notified())
+        .await
+        .unwrap();
+    assert!(
+        retry
+            .as_mut()
+            .poll(&mut Context::from_waker(&incumbent_waker))
+            .is_pending()
+    );
+    tokio::time::advance(Duration::from_millis(3)).await;
+    tokio::time::timeout(Duration::from_millis(50), incumbent.0.notified())
+        .await
+        .unwrap();
+    assert!(
+        matches!(retry.as_mut().poll(&mut Context::from_waker(&incumbent_waker)), Poll::Ready(Ok(n)) if n>0)
+    );
 }

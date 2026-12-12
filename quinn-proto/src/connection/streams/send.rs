@@ -5,6 +5,12 @@ use crate::{VarInt, connection::send_buffer::SendBuffer, frame};
 
 #[derive(Debug)]
 pub(super) struct Send {
+    /// Bytes accepted in this flight and its charge against the local send window.
+    pub(super) unacked: u64,
+    pub(super) bulk_flight: bool,
+    /// Requested length, capped just above the short-flight threshold. A canceled
+    /// async write may retry with a different buffer.
+    pub(super) requested: u64,
     pub(super) max_data: u64,
     pub(super) state: SendState,
     pub(super) pending: SendBuffer,
@@ -13,6 +19,10 @@ pub(super) struct Send {
     pub(super) fin_pending: bool,
     /// Whether this stream is in the `connection_blocked` list of `Streams`
     pub(super) connection_blocked: bool,
+    /// When this stream began waiting for connection-level credit, as a position in
+    /// `connection_blocked`; kept until the stream writes, so a stream woken but beaten
+    /// to the credit by another writer is not requeued behind it
+    pub(super) blocked_since: Option<u64>,
     /// The reason the peer wants us to stop, if `STOP_SENDING` was received
     pub(super) stop_reason: Option<VarInt>,
 }
@@ -25,9 +35,18 @@ impl Send {
             pending: SendBuffer::new(),
             priority: 0,
             fin_pending: false,
+            unacked: 0,
+            bulk_flight: false,
+            requested: 0,
             connection_blocked: false,
+            blocked_since: None,
             stop_reason: None,
         })
+    }
+
+    pub(super) fn wants_bulk(&self) -> bool {
+        self.bulk_flight
+            || self.requested.saturating_add(self.unacked) > super::state::STARTUP_BYTES
     }
 
     /// Whether the stream has been reset
@@ -54,12 +73,6 @@ impl Send {
         source: &mut S,
         limit: u64,
     ) -> Result<Written, WriteError> {
-        if !self.is_writable() {
-            return Err(WriteError::ClosedStream);
-        }
-        if let Some(error_code) = self.stop_reason {
-            return Err(WriteError::Stopped(error_code));
-        }
         let budget = self.max_data - self.pending.offset();
         if budget == 0 {
             return Err(WriteError::Blocked);
@@ -164,6 +177,17 @@ impl<'a> BytesArray<'a> {
 }
 
 impl BytesSource for BytesArray<'_> {
+    fn len_up_to(&self, cap: usize) -> usize {
+        let mut len = 0;
+        for chunk in &self.chunks[self.consumed..] {
+            len += chunk.len().min(cap - len);
+            if len == cap {
+                break;
+            }
+        }
+        len
+    }
+
     fn pop_chunk(&mut self, limit: usize) -> (Bytes, usize) {
         // The loop exists to skip empty chunks while still marking them as
         // consumed
@@ -209,6 +233,10 @@ impl<'a> ByteSlice<'a> {
 }
 
 impl BytesSource for ByteSlice<'_> {
+    fn len_up_to(&self, cap: usize) -> usize {
+        self.data.len().min(cap)
+    }
+
     fn pop_chunk(&mut self, limit: usize) -> (Bytes, usize) {
         let limit = limit.min(self.data.len());
         if limit == 0 {
@@ -228,6 +256,8 @@ impl BytesSource for ByteSlice<'_> {
 /// The purpose of this data type is to defer conversion as long as possible,
 /// so that no heap allocation is required in case no data is writable.
 pub(super) trait BytesSource {
+    fn len_up_to(&self, cap: usize) -> usize;
+
     /// Returns the next chunk from the source of owned chunks.
     ///
     /// This method will consume parts of the source.

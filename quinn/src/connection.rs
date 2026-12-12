@@ -254,6 +254,9 @@ impl Future for ConnectionDriver {
         // might need to reset a timer. Hence, we must loop until neither happens.
         keep_going |= conn.drive_timer(cx);
         conn.forward_endpoint_events();
+        // A socket waiting to transmit can still receive ACKs and MAX_DATA.
+        // Reserve immediately before waking writers and repoll to register expiry.
+        keep_going |= conn.inner.prepare_stream_writes(conn.runtime.now());
         conn.forward_app_events(&self.0.shared);
 
         if !conn.inner.is_drained() {

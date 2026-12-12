@@ -376,7 +376,25 @@ impl Connection {
     /// - a call was made to `handle_timeout`
     #[must_use]
     pub fn poll_timeout(&mut self) -> Option<Instant> {
+        if !self.streams.has_write_grant() {
+            self.timers.stop(Timer::WriteGrant);
+        }
         self.timers.next_timeout()
+    }
+
+    /// Reserve a small amount of available credit for a waiting writer before
+    /// delivering application events. When true, poll for a new timer deadline.
+    pub fn prepare_stream_writes(&mut self, now: Instant) -> bool {
+        if cfg!(feature = "interactive-streams")
+            && !self.state.is_closed()
+            && self.streams.grant_waiting_writer()
+        {
+            self.timers
+                .set(Timer::WriteGrant, now + Duration::from_millis(2));
+            true
+        } else {
+            false
+        }
     }
 
     /// Returns application-facing events
@@ -1208,6 +1226,7 @@ impl Connection {
                     self.path.challenge_pending = false;
                 }
                 Timer::Pacing => trace!("pacing timer expired"),
+                Timer::WriteGrant => self.streams.expire_write_grant(),
                 Timer::PushNewCid => {
                     // Update `retire_prior_to` field in NEW_CONNECTION_ID frame
                     let num_new_cid = self.local_cid_state.on_cid_timeout().into();

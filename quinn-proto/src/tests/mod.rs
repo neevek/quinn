@@ -214,6 +214,42 @@ fn server_stateless_reset() {
     );
 }
 
+#[cfg(feature = "interactive-streams")]
+#[test]
+fn canceled_bulk_wakeup_expires_without_a_transmit_or_another_ack() {
+    let mut pair = Pair::default();
+    let (ch, _) = pair.connect();
+    pair.drive();
+    let now = pair.time;
+    let conn = pair.client_conn_mut(ch);
+    while conn.poll().is_some() {}
+    conn.set_send_window(128 * 1024);
+    let a = conn.streams().open(Dir::Uni).unwrap();
+    let b = conn.streams().open(Dir::Uni).unwrap();
+    let buf = vec![0; 256 * 1024];
+    assert_eq!(conn.send_stream(a).write(&buf).unwrap(), 124 * 1024);
+    assert!(matches!(
+        conn.send_stream(b).write(&buf),
+        Err(crate::WriteError::Blocked)
+    ));
+    assert!(matches!(
+        conn.send_stream(a).write(&buf),
+        Err(crate::WriteError::Blocked)
+    ));
+    conn.set_send_window(129 * 1024);
+    assert!(conn.prepare_stream_writes(now));
+    assert!(matches!(conn.poll(),Some(Event::Stream(StreamEvent::Writable {id})) if id==b));
+    assert!(matches!(
+        conn.send_stream(a).write(&buf),
+        Err(crate::WriteError::Blocked)
+    ));
+    let deadline = conn.poll_timeout().unwrap();
+    assert_eq!(deadline, now + Duration::from_millis(2));
+    conn.handle_timeout(deadline);
+    assert!(matches!(conn.poll(),Some(Event::Stream(StreamEvent::Writable {id})) if id==a));
+    assert!(conn.send_stream(a).write(&buf).unwrap() > 0);
+}
+
 #[test]
 fn client_stateless_reset() {
     let _guard = subscribe();
