@@ -2283,6 +2283,105 @@ fn malformed_token_len() {
     );
 }
 
+#[cfg(feature = "interactive-streams")]
+fn armed_quiet_probe() -> (Pair, ConnectionHandle) {
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(90);
+    let mut config = client_config_with_deterministic_pns();
+    Arc::get_mut(&mut config.transport)
+        .unwrap()
+        .congestion_controller_factory(Arc::new(crate::congestion::BbrConfig::default()));
+    let (client, _) = pair.connect_with(config);
+    let stream = pair.client_streams(client).open(Dir::Bi).unwrap();
+    pair.client_send(client, stream).write(&[1; 128]).unwrap();
+    pair.drive_client();
+    pair.server.inbound.clear();
+    pair.drive();
+    let stream = pair.client_streams(client).open(Dir::Bi).unwrap();
+    pair.client_send(client, stream).write(&[2; 8]).unwrap();
+    pair.drive_client();
+    assert_eq!(
+        pair.client_conn_mut(client).poll_timeout(),
+        Some(pair.time + Duration::from_millis(8))
+    );
+    (pair, client)
+}
+
+#[test]
+#[cfg(feature = "interactive-streams")]
+fn local_rebind_cancels_quiet_probe() {
+    let (mut pair, client) = armed_quiet_probe();
+    let deadline = pair.time + Duration::from_millis(8);
+    let conn = pair.client_conn_mut(client);
+    conn.local_address_changed();
+    assert_ne!(conn.poll_timeout(), Some(deadline));
+}
+
+#[test]
+#[cfg(feature = "interactive-streams")]
+fn path_change_cancels_quiet_probe() {
+    let (mut pair, client) = armed_quiet_probe();
+    let now = pair.time;
+    let conn = pair.client_conn_mut(client);
+    conn.path_changed(now);
+    assert_ne!(conn.poll_timeout(), Some(now + Duration::from_millis(8)));
+}
+
+#[test]
+#[cfg(feature = "interactive-streams")]
+fn short_quiet_probe_cannot_shrink_gso_below_header_space() {
+    let (mut pair, client) = armed_quiet_probe();
+    let now = pair.time + Duration::from_millis(8);
+    pair.client_conn_mut(client).handle_timeout(now);
+    let s = pair.client_streams(client).open(Dir::Bi).unwrap();
+    pair.client_send(client, s).write(&[42; 4096]).unwrap();
+    let conn = pair.client_conn_mut(client);
+    let sent = |c: &crate::Connection| {
+        c.congestion_state()
+            .clone_box()
+            .into_any()
+            .downcast::<crate::congestion::Bbr>()
+            .unwrap()
+            .last_sent_for_test()
+    };
+    let before = sent(conn);
+    let mut buf = Vec::new();
+    let tx = conn.poll_transmit(now, 4, &mut buf).unwrap();
+    assert!(tx.segment_size.is_none());
+    assert_eq!(sent(conn), before + 1);
+    buf.clear();
+    assert!(conn.poll_transmit(now, 4, &mut buf).unwrap().size > 1000);
+}
+
+#[test]
+#[cfg(feature = "interactive-streams")]
+fn quiet_probe_on_loss_does_not_duplicate_stream_delivery() {
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(90);
+    let (client, server) = pair.connect();
+    let initial = pair.client_conn_mut(client).stats().frame_tx;
+    let id = pair.client_streams(client).open(Dir::Bi).unwrap();
+    pair.client_send(client, id).write(&[7; 128]).unwrap();
+    pair.client_send(client, id).finish().unwrap();
+    pair.drive_client();
+    assert!(!pair.server.inbound.is_empty());
+    pair.server.inbound.clear();
+    pair.drive();
+    let after = pair.client_conn_mut(client).stats().frame_tx;
+    assert!(after.ping > initial.ping);
+    assert!(after.stream >= initial.stream + 3);
+    assert_eq!(pair.server_streams(server).accept(Dir::Bi), Some(id));
+    let mut recv = pair.server_recv(server, id);
+    let mut chunks = recv.read(true).unwrap();
+    assert_eq!(
+        chunks.next(1024).unwrap().unwrap().bytes.as_ref(),
+        &[7; 128]
+    );
+    assert!(chunks.next(1024).unwrap().is_none());
+    let _ = chunks.finalize();
+    pair.drive();
+}
+
 #[test]
 fn loss_probe_requests_immediate_ack() {
     let _guard = subscribe();

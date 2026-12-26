@@ -6,6 +6,26 @@ through `[patch.crates-io]` by commit, so it serves quinn and rstun in every omn
 meshieve build (desktop, Linux, iOS, Android). Show the changes with
 `git diff quinn-proto-0.11.13 -- quinn-proto`.
 
+## Delayed stream paths
+
+With `interactive-streams`, measured RTTs of at least 60 ms enable three
+bounded responses to loss in the application packet space.
+
+* An ACK-dominated interval missing at least a third of its packet numbers
+  can request ACKs every eight packets, with the reordering trigger retained.
+  This requires negotiated ACK_FREQUENCY support and no explicit application
+  policy. Restore the usual thresholds when the flight subsides.
+* On lossy bulk receives, advertise returned credit sooner for 8–16 MiB
+  windows. The limits themselves do not change. For a bidirectional stream
+  in this range, a repeatedly lost offset can get one spaced copy. An ACK of
+  either packet frees the stream bytes once, while loss of both requeues
+  them once. The copies use ordinary packet pacing and congestion accounting.
+* After a recent stream loss, a short quiet bidirectional flight can elicit
+  one delayed PING. A small opening request can ride that probe again.
+
+See `src/connection/recovery.rs`. No new stream encoding or negotiation is
+required. MTU probes and the black hole detector are unchanged.
+
 ## MTU discovery under loss
 
 In `src/connection/mtud.rs`, a later successful delivery at the same size rules

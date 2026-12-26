@@ -10,6 +10,7 @@ pub(super) struct AckFrequencyState {
     // Sending ACK_FREQUENCY frames
     //
     in_flight_ack_frequency_frame: Option<(u64, Duration)>,
+    pending_max_delay: Duration,
     next_outgoing_sequence_number: VarInt,
     pub(super) peer_max_ack_delay: Duration,
 
@@ -24,6 +25,7 @@ impl AckFrequencyState {
     pub(super) fn new(default_max_ack_delay: Duration) -> Self {
         Self {
             in_flight_ack_frequency_frame: None,
+            pending_max_delay: Duration::ZERO,
             next_outgoing_sequence_number: VarInt(0),
             peer_max_ack_delay: default_max_ack_delay,
 
@@ -55,12 +57,7 @@ impl AckFrequencyState {
     /// in-flight `max_ack_delay`s (i.e. proposed values that haven't been acknowledged yet, but
     /// might be already in use by the peer).
     pub(super) fn max_ack_delay_for_pto(&self) -> Duration {
-        // Note: we have at most one in-flight ACK_FREQUENCY frame
-        if let Some((_, max_ack_delay)) = self.in_flight_ack_frequency_frame {
-            self.peer_max_ack_delay.max(max_ack_delay)
-        } else {
-            self.peer_max_ack_delay
-        }
+        self.peer_max_ack_delay.max(self.pending_max_delay)
     }
 
     /// Returns the next sequence number for an ACK_FREQUENCY frame
@@ -93,6 +90,9 @@ impl AckFrequencyState {
 
     /// Notifies the [`AckFrequencyState`] that a packet containing an ACK_FREQUENCY frame was sent
     pub(super) fn ack_frequency_sent(&mut self, pn: u64, requested_max_ack_delay: Duration) {
+        // A lost ACK can hide an earlier increase. Only confirmation of the
+        // newest sequence proves all older requests have been superseded.
+        self.pending_max_delay = self.pending_max_delay.max(requested_max_ack_delay);
         self.in_flight_ack_frequency_frame = Some((pn, requested_max_ack_delay));
     }
 
@@ -101,6 +101,7 @@ impl AckFrequencyState {
         match self.in_flight_ack_frequency_frame {
             Some((number, requested_max_ack_delay)) if number == pn => {
                 self.in_flight_ack_frequency_frame = None;
+                self.pending_max_delay = Duration::ZERO;
                 self.peer_max_ack_delay = requested_max_ack_delay;
             }
             _ => {}
@@ -153,3 +154,18 @@ const MAX_RTT_ERROR: f32 = 0.2;
 /// extension and an explicit max ACK delay is not configured.
 // Keep in sync with `AckFrequencyConfig::max_ack_delay` documentation
 const MIN_AUTOMATIC_ACK_DELAY: Duration = Duration::from_millis(25);
+
+#[test]
+fn pto_covers_replaced_ack_frequency_until_latest_confirmation() {
+    let short = Duration::from_millis(10);
+    let normal = Duration::from_millis(25);
+    let mut state = AckFrequencyState::new(normal);
+    state.ack_frequency_sent(1, short);
+    state.on_acked(1);
+    state.ack_frequency_sent(2, normal);
+    state.ack_frequency_sent(3, short);
+    state.on_acked(2);
+    assert_eq!(state.max_ack_delay_for_pto(), normal);
+    state.on_acked(3);
+    assert_eq!(state.max_ack_delay_for_pto(), short);
+}

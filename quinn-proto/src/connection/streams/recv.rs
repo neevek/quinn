@@ -360,7 +360,13 @@ impl<'a> Chunks<'a> {
 
         // If the stream hasn't finished, we may need to issue stream-level flow control credit
         if let ChunksState::Readable(mut rs) = state {
-            let (_, max_stream_data) = rs.max_stream_data(self.streams.stream_receive_window);
+            let window = self.streams.stream_receive_window;
+            let (limit, mut max_stream_data) = rs.max_stream_data(window);
+            if self.streams.early_credit && rs.can_send_flow_control() {
+                max_stream_data = ShouldTransmit(
+                    limit - rs.sent_max_stream_data >= super::state::credit_threshold(window, true),
+                );
+            }
             should_transmit |= max_stream_data.0;
             if max_stream_data.0 {
                 self.pending.max_stream_data.insert(self.id);

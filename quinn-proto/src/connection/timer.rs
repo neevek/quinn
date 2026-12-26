@@ -22,10 +22,12 @@ pub(crate) enum Timer {
     MaxAckDelay = 8,
     /// Release credit held for a writer whose pending write may have been canceled.
     WriteGrant = 9,
+    /// One probe after a short flight on a lossy path goes quiet.
+    QuietProbe = 10,
 }
 
 impl Timer {
-    pub(crate) const VALUES: [Self; 10] = [
+    pub(crate) const VALUES: [Self; 11] = [
         Self::LossDetection,
         Self::Idle,
         Self::Close,
@@ -36,13 +38,14 @@ impl Timer {
         Self::PushNewCid,
         Self::MaxAckDelay,
         Self::WriteGrant,
+        Self::QuietProbe,
     ];
 }
 
 /// A table of data associated with each distinct kind of `Timer`
 #[derive(Debug, Copy, Clone, Default)]
 pub(crate) struct TimerTable {
-    data: [Option<Instant>; 10],
+    data: [Option<Instant>; Timer::VALUES.len()],
 }
 
 impl TimerTable {

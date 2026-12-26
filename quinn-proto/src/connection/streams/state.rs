@@ -20,6 +20,14 @@ use crate::{
     transport_parameters::TransportParameters,
 };
 
+pub(super) fn credit_threshold(window: u64, early: bool) -> u64 {
+    if early && (8 << 20..=16 << 20).contains(&window) {
+        window / 64
+    } else {
+        window / 8
+    }
+}
+
 /// Wrapper around `Recv` that facilitates reusing `Recv` instances
 #[derive(Debug)]
 pub(super) enum StreamRecv {
@@ -67,6 +75,7 @@ impl StreamRecv {
 
 #[allow(unreachable_pub)] // fuzzing only
 pub struct StreamsState {
+    pub(crate) early_credit: bool,
     pub(super) side: Side,
     // Set of streams that are currently open, or could be immediately opened by the peer
     pub(super) send: FxHashMap<StreamId, Option<Box<Send>>>,
@@ -160,6 +169,7 @@ impl StreamsState {
         stream_receive_window: VarInt,
     ) -> Self {
         let mut this = Self {
+            early_credit: false,
             side,
             send: FxHashMap::default(),
             recv: FxHashMap::default(),
@@ -561,6 +571,44 @@ impl StreamsState {
                 Dir::Bi => stats.max_streams_bidi += 1,
             }
         }
+    }
+
+    /// Send only an exact, still-outstanding frame. The normal loss path
+    /// remains responsible for resegmentation after an MTU reduction.
+    pub(crate) fn write_copy(
+        &self,
+        meta: &frame::StreamMeta,
+        buf: &mut Vec<u8>,
+        max: usize,
+    ) -> bool {
+        let Some(s) = self.send.get(&meta.id).and_then(|s| s.as_ref()) else {
+            return false;
+        };
+        if s.is_reset() {
+            return false;
+        }
+        let start = buf.len();
+        let mut remaining = meta.offsets.clone();
+        let len = (remaining.end - remaining.start) as usize;
+        meta.encode(false, buf);
+        if buf.len() + len != max {
+            buf.truncate(start);
+            meta.encode(true, buf);
+            if buf.len() + len > max {
+                buf.truncate(start);
+                return false;
+            }
+        }
+        while remaining.start < remaining.end {
+            let data = s.pending.get(remaining.clone());
+            if data.is_empty() {
+                buf.truncate(start);
+                return false;
+            }
+            remaining.start += data.len() as u64;
+            buf.put_slice(data);
+        }
+        true
     }
 
     pub(crate) fn write_stream_frames(
@@ -1155,7 +1203,7 @@ impl StreamsState {
         // the decision, to accommodate for connection using bigger windows requiring
         // less updates.
         let diff = self.local_max_data - self.sent_max_data.into_inner();
-        ShouldTransmit(diff >= (self.receive_window / 8))
+        ShouldTransmit(diff >= credit_threshold(self.receive_window, self.early_credit))
     }
 
     /// Update counters for removal of a stream
@@ -1594,6 +1642,17 @@ mod tests {
         );
         assert_eq!(client.local_max_data - initial_max, 48);
         assert!(!client.recv.contains_key(&id));
+    }
+
+    #[test]
+    fn early_credit_only_changes_large_mobile_windows() {
+        for w in [0, 1 << 20, 3 << 20, 32 << 20, 64 << 20] {
+            assert_eq!(credit_threshold(w, true), w / 8);
+        }
+        for w in [8 << 20, 15 << 20, 16 << 20] {
+            assert_eq!(credit_threshold(w, true), w / 64);
+            assert_eq!(credit_threshold(w, false), w / 8);
+        }
     }
 
     #[test]

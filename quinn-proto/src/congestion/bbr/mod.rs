@@ -70,6 +70,11 @@ pub struct Bbr {
 }
 
 impl Bbr {
+    #[cfg(all(test, feature = "interactive-streams"))]
+    pub(crate) fn last_sent_for_test(&self) -> u64 {
+        self.max_sent_packet_number
+    }
+
     /// Construct a state using the given `config` and current time `now`
     pub fn new(config: Arc<BbrConfig>, current_mtu: u16) -> Self {
         let initial_window = config.initial_window;

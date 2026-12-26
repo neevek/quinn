@@ -65,6 +65,7 @@ use paths::{PathData, PathResponses};
 
 pub(crate) mod qlog;
 
+mod recovery;
 mod send_buffer;
 
 mod spaces;
@@ -209,6 +210,7 @@ pub struct Connection {
     // ACK frequency
     //
     ack_frequency: AckFrequencyState,
+    recovery: recovery::Recovery,
 
     //
     // Loss Detection
@@ -329,6 +331,7 @@ impl Connection {
             packet_number_filter: PacketNumberFilter::new(&mut rng),
 
             path_responses: PathResponses::default(),
+            recovery: recovery::Recovery::default(),
             close: false,
 
             ack_frequency: AckFrequencyState::new(get_max_ack_delay(
@@ -689,8 +692,6 @@ impl Connection {
                         builder.pad_to(segment_size as u16);
                     }
 
-                    builder.finish_and_track(now, self, sent_frames.take(), buf);
-
                     if num_datagrams == 1 {
                         // Set the segment size for this GSO batch to the size of the first UDP
                         // datagram in the batch. Larger data that cannot be fragmented
@@ -698,10 +699,12 @@ impl Connection {
                         // sending large enough volumes of data for GSO to be useful, we expect
                         // packet sizes to usually be consistent, e.g. populated by max-size STREAM
                         // frames or uniformly sized datagrams.
-                        segment_size = buf.len();
+                        // Keep the builder until we know another datagram can
+                        // follow. Early exits must still notify congestion control.
+                        segment_size = cmp::max(builder.min_size, buf.len()) + builder.tag_len;
                         // Clip the unused capacity out of the buffer so future packets don't
                         // overrun
-                        buf_capacity = buf.len();
+                        buf_capacity = segment_size;
 
                         // Check whether the data we planned to send will fit in the reduced segment
                         // size. If not, bail out and leave it for the next GSO batch so we don't
@@ -712,11 +715,17 @@ impl Connection {
                         if space_id == SpaceId::Data {
                             let frame_space_1rtt =
                                 segment_size.saturating_sub(self.predict_1rtt_overhead(Some(pn)));
-                            if self.space_can_send(space_id, frame_space_1rtt).is_empty() {
+                            // A short repair can lead a batch even with bulk data
+                            // queued. Start a fresh batch if a new header won't fit.
+                            if segment_size < MIN_PACKET_SPACE
+                                || self.space_can_send(space_id, frame_space_1rtt).is_empty()
+                            {
+                                builder_storage = Some(builder);
                                 break;
                             }
                         }
                     }
+                    builder.finish_and_track(now, self, sent_frames.take(), buf);
                 }
 
                 // Allocate space for another datagram
@@ -1221,12 +1230,14 @@ impl Connection {
                     debug!("path validation failed");
                     if let Some((_, prev)) = self.prev_path.take() {
                         self.path = prev;
+                        self.reset_feedback();
                     }
                     self.path.challenge = None;
                     self.path.challenge_pending = false;
                 }
                 Timer::Pacing => trace!("pacing timer expired"),
                 Timer::WriteGrant => self.streams.expire_write_grant(),
+                Timer::QuietProbe => self.quiet_probe(),
                 Timer::PushNewCid => {
                     // Update `retire_prior_to` field in NEW_CONNECTION_ID frame
                     let num_new_cid = self.local_cid_state.on_cid_timeout().into();
@@ -1417,6 +1428,7 @@ impl Connection {
     /// faster or reduce loss to settle on optimal values by restarting from the initial
     /// configuration in the [`TransportConfig`].
     pub fn path_changed(&mut self, now: Instant) {
+        self.reset_feedback();
         self.path.reset(now, &self.config);
     }
 
@@ -1496,7 +1508,11 @@ impl Connection {
 
         let mut ack_eliciting_acked = false;
         for packet in newly_acked.elts() {
-            if let Some(info) = self.spaces[space].take(packet) {
+            if let Some(mut info) = self.spaces[space].take(packet) {
+                if cfg!(feature = "interactive-streams") && space == SpaceId::Data {
+                    self.recovery
+                        .acknowledged(packet, &mut info, &mut self.spaces[space]);
+                }
                 if let Some(acked) = info.largest_acked {
                     // Assume ACKs for all packets below the largest acknowledged in `packet` have
                     // been received. This can cause the peer to spuriously retransmit if some of
@@ -1778,7 +1794,12 @@ impl Connection {
             );
 
             for &packet in &lost_packets {
-                let info = self.spaces[pn_space].take(packet).unwrap(); // safe: lost_packets is populated just above
+                let mut info = self.spaces[pn_space].take(packet).unwrap(); // safe: lost_packets is populated just above
+                if cfg!(feature = "interactive-streams") && pn_space == SpaceId::Data {
+                    self.recovery
+                        .lost(packet, &mut info, &mut self.spaces[pn_space]);
+                    self.note_losses(now, &info);
+                }
                 self.config.qlog_sink.emit_packet_lost(
                     packet,
                     &info,
@@ -3037,6 +3058,7 @@ impl Connection {
             }
         }
 
+        self.feedback(now, number, !ack_eliciting);
         let space = &mut self.spaces[SpaceId::Data];
         if space
             .pending_acks
@@ -3080,6 +3102,7 @@ impl Connection {
     }
 
     fn migrate(&mut self, now: Instant, remote: SocketAddr) {
+        self.reset_feedback();
         trace!(%remote, "migration initiated");
         self.path_counter = self.path_counter.wrapping_add(1);
         // Reset rtt/congestion state for new path unless it looks like a NAT rebinding.
@@ -3122,6 +3145,7 @@ impl Connection {
 
     /// Handle a change in the local address, i.e. an active migration
     pub fn local_address_changed(&mut self) {
+        self.reset_feedback();
         self.update_rem_cid();
         self.ping();
     }
@@ -3223,7 +3247,12 @@ impl Connection {
             let sequence_number = self.ack_frequency.next_sequence_number();
 
             // Safe to unwrap because this is always provided when ACK frequency is enabled
-            let config = self.config.ack_frequency_config.as_ref().unwrap();
+            let config = self
+                .config
+                .ack_frequency_config
+                .as_ref()
+                .or(self.recovery.ack_config.as_ref())
+                .unwrap();
 
             // Ensure the delay is within bounds to avoid a PROTOCOL_VIOLATION error
             let max_ack_delay = self.ack_frequency.candidate_max_ack_delay(
@@ -3420,9 +3449,22 @@ impl Connection {
 
         // STREAM
         if space_id == SpaceId::Data {
-            sent.stream_frames =
-                self.streams
-                    .write_stream_frames(buf, max_size, self.config.send_fairness);
+            let copy = if cfg!(feature = "interactive-streams") && !is_0rtt {
+                self.recovery
+                    .spare(now, pn, space, &self.streams, buf, max_size)
+            } else {
+                None
+            };
+            if let Some(frame) = copy {
+                sent.stream_frames.push(frame);
+            } else {
+                sent.stream_frames =
+                    self.streams
+                        .write_stream_frames(buf, max_size, self.config.send_fairness);
+                if !is_0rtt {
+                    self.watch_streams(now, pn, &sent.stream_frames);
+                }
+            }
             self.stats.frame_tx.stream += sent.stream_frames.len() as u64;
         }
 
