@@ -6,6 +6,14 @@ through `[patch.crates-io]` by commit, so it serves quinn and rstun in every omn
 meshieve build (desktop, Linux, iOS, Android). Show the changes with
 `git diff quinn-proto-0.11.13 -- quinn-proto`.
 
+## MTU discovery under loss
+
+In `src/connection/mtud.rs`, a later successful delivery at the same size rules
+out earlier losses of that size as evidence of an MTU decrease. Track the
+newest such packet in send order. Loss at the configured minimum no longer
+restarts the discovery cooldown. Larger losses after the last successful
+delivery still trigger the usual fallback after four suspicious bursts.
+
 ## Rate-based BBR
 
 Measured on jmstudio ↔ la/sj (~180 ms RTT; uplink policed at ~50 Mbit/s, downlink losing

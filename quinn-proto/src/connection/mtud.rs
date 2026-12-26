@@ -352,9 +352,8 @@ impl SearchState {
 /// First, contiguous groups of lost packets ("loss bursts") are aggregated, because a group of
 /// packets all lost together were probably lost for the same reason.
 ///
-/// A loss burst is deemed "suspicious" if it contains no packets that are (a) smaller than the
-/// minimum MTU or (b) smaller than a more recent acknowledged packet, because such a burst could be
-/// fully explained by a reduction in MTU.
+/// A loss burst is suspicious only if every packet exceeds the minimum MTU and
+/// no later delivery demonstrates that the smallest packet would still fit.
 ///
 /// When the number of suspicious loss bursts exceeds [`BLACK_HOLE_THRESHOLD`], we judge the
 /// evidence for an MTU black hole to be sufficient.
@@ -364,8 +363,7 @@ struct BlackHoleDetector {
     suspicious_loss_bursts: Vec<LossBurst>,
     /// Loss burst currently being aggregated, if any
     current_loss_burst: Option<CurrentLossBurst>,
-    /// Packet number of the biggest packet larger than `min_mtu` which we've received
-    /// acknowledgment of more recently than any suspicious loss burst, if any
+    /// Latest packet number acknowledged at `acked_mtu` since the last suspicious loss.
     largest_post_loss_packet: u64,
     /// The maximum of `min_mtu` and the size of `largest_post_loss_packet`, or exactly `min_mtu` if
     /// no larger packets have been received since the most recent loss burst.
@@ -399,14 +397,17 @@ impl BlackHoleDetector {
 
     fn on_non_probe_acked(&mut self, pn: u64, len: u16) {
         if len <= self.acked_mtu {
-            // We've already seen a larger packet since the most recent suspicious loss burst;
-            // nothing to do.
+            // Full-size packets usually have the same size. Keep the newest delivery
+            // in send order even when acknowledgments arrive out of order.
+            if len == self.acked_mtu {
+                self.largest_post_loss_packet = self.largest_post_loss_packet.max(pn);
+            }
             return;
         }
         self.acked_mtu = len;
         // This might go backwards, but that's okay as described in `on_probe_acked`.
         self.largest_post_loss_packet = pn;
-        // Loss bursts packets smaller than this are retroactively deemed non-suspicious.
+        // This delivery also rules out pending losses up to this size.
         self.suspicious_loss_bursts
             .retain(|burst| burst.smallest_packet_size > len);
     }
@@ -448,11 +449,11 @@ impl BlackHoleDetector {
         let Some(burst) = self.current_loss_burst.take() else {
             return;
         };
-        // If a loss burst contains a packet smaller than the minimum MTU or a more recently
-        // transmitted packet, it is not suspicious.
-        if burst.smallest_packet_size < self.min_mtu
+        // Loss at the floor cannot be remedied by shrinking packets. Counting it
+        // would keep restarting the cooldown before we can probe again.
+        if burst.smallest_packet_size <= self.min_mtu
             || (burst.latest_non_probe < self.largest_post_loss_packet
-                && burst.smallest_packet_size < self.acked_mtu)
+                && burst.smallest_packet_size <= self.acked_mtu)
         {
             return;
         }
@@ -856,6 +857,65 @@ mod tests {
         let state = SearchState::new(1200, 1450, &config);
         assert_eq!(state.lower_bound, 1200);
         assert_eq!(state.upper_bound, 1450);
+    }
+
+    #[test]
+    fn later_equal_size_delivery_rules_out_earlier_losses() {
+        let mut mtud = default_mtud();
+        let now = Instant::now();
+        drive_to_completion(&mut mtud, now, 1452);
+        let mtu = mtud.current_mtu();
+        assert!(mtu > 1200);
+
+        // Recovery processes new ACKs before declaring earlier packets lost.
+        // Reordered acknowledgments must not move the evidence backwards.
+        mtud.on_acked(SpaceId::Data, 120, mtu);
+        mtud.on_acked(SpaceId::Data, 101, mtu);
+        for pn in [104, 106, 108, 110] {
+            mtud.on_non_probe_lost(pn, mtu);
+        }
+        assert!(!mtud.black_hole_detected(now));
+        assert_eq!(mtud.current_mtu(), mtu);
+
+        // A real decrease after the successful delivery must still be detected,
+        // even if smaller packets continue to get through.
+        mtud.on_acked(SpaceId::Data, 140, 1200);
+        for pn in [122, 124, 126, 128] {
+            mtud.on_non_probe_lost(pn, mtu);
+        }
+        assert!(mtud.black_hole_detected(now));
+        assert_eq!(mtud.current_mtu(), 1200);
+    }
+
+    #[test]
+    fn equal_size_ack_before_loss_classification_prevents_fallback() {
+        let mut bhd = BlackHoleDetector::new(1200);
+        bhd.on_non_probe_acked(20, 1350);
+        for pn in [10, 12, 14, 16] {
+            bhd.on_non_probe_lost(pn, 1350);
+        }
+        assert!(!bhd.black_hole_detected());
+    }
+
+    #[test]
+    fn losses_at_minimum_do_not_postpone_rediscovery() {
+        let mut mtud = MtuDiscovery::new(1350, 1250, None, MtuDiscoveryConfig::default());
+        let now = Instant::now();
+        for pn in [2, 4, 6, 8] {
+            mtud.on_non_probe_lost(pn, 1350);
+        }
+        assert!(mtud.black_hole_detected(now));
+        assert_eq!(mtud.current_mtu(), 1250);
+        for pn in [10, 12, 14, 16] {
+            mtud.on_non_probe_lost(pn, 1250);
+        }
+        let before = now + Duration::from_secs(59);
+        assert!(!mtud.black_hole_detected(before));
+        assert_eq!(mtud.poll_transmit(before, 20), None);
+        assert!(
+            mtud.poll_transmit(now + Duration::from_secs(60), 21)
+                .is_some()
+        );
     }
 
     // Loss of packets larger than have been acknowledged should indicate a black hole
